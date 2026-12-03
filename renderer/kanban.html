@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; font-src 'self' data:; connect-src 'none'; frame-src 'self' about: blob:; object-src 'none'; base-uri 'none'">
+  <title>Kanban</title>
+  <link rel="stylesheet" href="mindmap.css">
+</head>
+<body data-tool="kanban">
+  <header id="titlebar">
+    <nav aria-label="主菜单">
+      <button data-menu="file" aria-haspopup="menu" aria-expanded="false">文件</button>
+      <button data-menu="edit" aria-haspopup="menu" aria-expanded="false">操作</button>
+      <button data-menu="properties" aria-haspopup="menu" aria-expanded="false">属性</button>
+      <button data-menu="view" aria-haspopup="menu" aria-expanded="false">视图</button>
+    </nav>
+    <div class="window-title">Kanban</div>
+    <div class="window-controls">
+      <button data-window="minimize" aria-label="最小化"><svg viewBox="0 0 12 12"><path d="M1 6h10"/></svg></button>
+      <button data-window="maximize" aria-label="最大化"><svg viewBox="0 0 12 12"><path d="M2 2h8v8H2z"/></svg></button>
+      <button data-window="close" aria-label="关闭"><svg viewBox="0 0 12 12"><path d="m2 2 8 8m0-8-8 8"/></svg></button>
+    </div>
+  </header>
+  <main id="map" tabindex="0" aria-label="思维导图画布；右键创建主题，空格拖动平移">
+    <div id="board"><svg id="edges" aria-label="节点连线"></svg><div id="nodes"></div></div>
+    <div id="empty" aria-hidden="true"><span>从一个想法开始</span><small>右键创建主题</small></div>
+  </main>
+  <div id="menu" role="menu" hidden></div>
+  <div id="toast" role="status" hidden></div>
+  <dialog id="properties">
+    <form id="properties-form">
+      <h2>节点属性</h2>
+      <label>名称<input id="node-name" maxlength="100" required></label>
+      <label>颜色<select id="node-color"><option value="neutral">默认</option><option value="blue">蓝色</option><option value="green">绿色</option><option value="orange">橙色</option><option value="purple">紫色</option></select></label>
+      <label>备注<textarea id="node-note" maxlength="5000" rows="5"></textarea></label>
+      <div class="dialog-actions"><button type="button" id="properties-cancel">取消</button><button type="submit" class="primary">保存</button></div>
+    </form>
+  </dialog>
+  <script src="mindmap-model.js"></script>
+  <script src="selection.js"></script>
+  <script src="kanban-app.js"></script>
+</body>
+</html>

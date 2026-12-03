@@ -1,0 +1,264 @@
+{
+  "oneOf": [
+    {
+      "type": "object",
+      "required": [
+        "method",
+        "args"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "const": "list"
+        },
+        "args": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 0
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "method",
+        "args"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "const": "links"
+        },
+        "args": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 0
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "method",
+        "args"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "const": "find"
+        },
+        "args": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": [
+            {
+              "type": "string",
+              "minLength": 1
+            }
+          ],
+          "additionalItems": false
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "method",
+        "args"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "const": "register"
+        },
+        "args": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 3,
+          "items": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          ],
+          "additionalItems": false
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "method",
+        "args"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "const": "rename"
+        },
+        "args": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "string",
+              "minLength": 1
+            }
+          ],
+          "additionalItems": false
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "method",
+        "args"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "const": "move"
+        },
+        "args": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          ],
+          "additionalItems": false
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "method",
+        "args"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "const": "remove"
+        },
+        "args": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": [
+            {
+              "type": "string",
+              "minLength": 1
+            }
+          ],
+          "additionalItems": false
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "method",
+        "args"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "const": "connect"
+        },
+        "args": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": [
+            {
+              "type": "object",
+              "required": [
+                "sourceId",
+                "targetId",
+                "elementId",
+                "label"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "sourceId": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "targetId": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "elementId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200
+                },
+                "label": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 100
+                }
+              }
+            }
+          ],
+          "additionalItems": false
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "method",
+        "args"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "const": "disconnect"
+        },
+        "args": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": [
+            {
+              "type": "string",
+              "minLength": 1
+            }
+          ],
+          "additionalItems": false
+        }
+      }
+    }
+  ]
+}

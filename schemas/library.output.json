@@ -1,0 +1,8 @@
+{
+  "type": [
+    "object",
+    "array",
+    "boolean",
+    "null"
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "source": "HUB/sdks/typescript/src",
+  "transform": "node:module.stripTypeScriptTypes (strip), .ts -> .mjs",
+  "sha256": {
+    "index.ts": "e00b5759d2c843b9402fd71abde1059c53d007f714290843bbadd645cf2f3a72",
+    "tcp.ts": "76a604fbe30336f87bbcba56a2a52a6b3dbcd909d41b724197309b7db60c5b65"
+  }
+}

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="kanbanBg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3B82F6"/>
+      <stop offset="1" stop-color="#1D4ED8"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="url(#kanbanBg)"/>
+  <rect x="4.5" y="4.5" width="55" height="55" rx="11.5" stroke="#FFFFFF" stroke-opacity="0.18"/>
+  <path d="M24 32C29 32 29 20 36 20M24 32C29 32 29 44 36 44M24 32H40" stroke="#BFDBFE" stroke-width="2.6" stroke-linecap="round"/>
+  <rect x="11" y="25" width="14" height="14" rx="4" fill="#FFFFFF"/>
+  <rect x="36" y="14" width="16" height="11" rx="3.5" fill="#EFF6FF"/>
+  <rect x="40" y="27.5" width="13" height="9" rx="3" fill="#DBEAFE"/>
+  <rect x="36" y="39" width="16" height="11" rx="3.5" fill="#EFF6FF"/>
+  <circle cx="18" cy="32" r="2.6" fill="#2563EB"/>
+</svg>

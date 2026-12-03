@@ -1,0 +1,55 @@
+[tool]
+id = "dev.kanban.app"
+name = "Kanban"
+version = "1.0.0"
+description = "Kanban 思维导图与节点画布"
+category = "效率工具"
+icon = "icon.svg"
+platforms = ["windows", "macos"]
+
+[runtime]
+kind = "node"
+entry = "provider.mjs"
+mode = "daemon"
+transport = "tcp"
+max_concurrency = 8
+
+[[provides]]
+name = "open"
+description = "打开或聚焦 Kanban 思维导图主窗口"
+input = "schemas/open.input.json"
+output = "schemas/open.output.json"
+timeout_ms = 120000
+
+[[provides]]
+name = "keepalive"
+description = "维持 Kanban 常驻窗口活跃续租"
+input = "schemas/keepalive.input.json"
+output = "schemas/keepalive.output.json"
+timeout_ms = 120000
+
+[[provides]]
+name = "library"
+description = "单点读写页面节点目录与跨页跳转关系"
+input = "schemas/library.input.json"
+output = "schemas/library.output.json"
+timeout_ms = 120000
+
+[[requires]]
+capability = "dev.kanban.editor.open"
+version = "^1"
+optional = true
+
+[[requires]]
+capability = "dev.kanban.editor.render"
+version = "^1"
+optional = true
+
+[[requires]]
+capability = "dev.kanban.app.keepalive"
+version = "^1"
+optional = true
+
+[events]
+publishes = []
+subscribes = ["dev.kanban.editor.saved"]

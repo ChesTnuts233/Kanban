@@ -1,0 +1,97 @@
+{
+  "name": "kanban",
+  "version": "1.5.1",
+  "private": true,
+  "description": "Kanban 思维导图与节点画布",
+  "author": "Kanban",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "main": "electron/kanban-main.cjs",
+  "scripts": {
+    "postinstall": "node node_modules/electron/install.js",
+    "start": "electron .",
+    "test": "node --test tests/*.test.cjs",
+    "test:standalone": "node tests/kanban-standalone.e2e.cjs",
+    "icons": "node scripts/icon.cjs",
+    "build:win": "node scripts/build.cjs --win",
+    "build:mac": "node scripts/build.cjs --mac",
+    "build:mac:arm64": "node scripts/build.cjs --mac --arm64",
+    "build:mac:intel": "node scripts/build.cjs --mac --x64",
+    "build:mac:all": "node scripts/build.cjs --mac --all"
+  },
+  "dependencies": {
+    "fflate": "0.8.2",
+    "linkedom": "^0.18.15"
+  },
+  "build": {
+    "appId": "dev.kanban.app",
+    "productName": "Kanban",
+    "directories": {
+      "output": "release",
+      "buildResources": "assets"
+    },
+    "files": [
+      "electron/**/*",
+      "renderer/**/*",
+      "assets/**/*",
+      "package.json",
+      "!**/*.map"
+    ],
+    "asar": true,
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "deleteAppDataOnUninstall": false,
+      "runAfterFinish": false,
+      "artifactName": "Kanban-Setup-${version}-${arch}.exe"
+    },
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "category": "public.app-category.productivity",
+      "icon": "assets/icon.icns",
+      "minimumSystemVersion": "12.0",
+      "hardenedRuntime": true,
+      "entitlements": "assets/entitlements.mac.plist",
+      "entitlementsInherit": "assets/entitlements.mac.plist",
+      "artifactName": "Kanban-${version}-${arch}.${ext}"
+    },
+    "dmg": {
+      "title": "Kanban ${version}",
+      "contents": [
+        {
+          "x": 130,
+          "y": 220
+        },
+        {
+          "x": 410,
+          "y": 220,
+          "type": "link",
+          "path": "/Applications"
+        }
+      ]
+    }
+  },
+  "devDependencies": {
+    "electron": "45.3.4",
+    "electron-builder": "^26.18.0",
+    "playwright": "^1.58.0"
+  }
+}
