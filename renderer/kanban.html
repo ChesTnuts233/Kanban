@@ -47,6 +47,7 @@
         </label>
         <label>接口协议
           <select id="provider-protocol">
+            <option value="sub2api">Sub2API (Responses / 聚合网关)</option>
             <option value="openai">OpenAI 兼容 (Chat Completions)</option>
             <option value="anthropic">Anthropic (Messages API)</option>
           </select>
@@ -114,9 +115,13 @@
           <label>推理强度 (Reasoning Effort)
             <select id="ai-reasoning">
               <option value="">默认</option>
+              <option value="minimal">minimal（最少）</option>
               <option value="low">low（轻量）</option>
               <option value="medium">medium（均衡）</option>
               <option value="high">high（深度）</option>
+              <option value="xhigh">xhigh（更深）</option>
+              <option value="max">max（最大）</option>
+              <option value="ultra">ultra（超高）</option>
             </select>
           </label>
           <label>请求超时 (秒)

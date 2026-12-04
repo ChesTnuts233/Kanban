@@ -8,7 +8,7 @@
   const colors = ['neutral', 'blue', 'green', 'orange', 'purple'];
   const inputRoles = ['task', 'prompt', 'text'];
   const roleLabels = { task: '任务说明', prompt: '提示词', text: '文本输入' };
-  const effortLevels = ['', 'low', 'medium', 'high'];
+  const effortLevels = ['', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
   const allowedAiConfigKeys = new Set(['providerId', 'model', 'temperature', 'topP', 'maxTokens', 'reasoningEffort', 'timeoutSeconds']);
 
   function defaultAiConfig(partial = {}) {

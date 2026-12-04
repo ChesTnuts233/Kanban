@@ -21,14 +21,27 @@ const path = require('node:path');
         res.end(JSON.stringify({ data: [{ id: 'mock-gpt-4.1' }, { id: 'mock-o4-mini' }] }));
         return;
       }
-      if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+      if (req.method === 'POST' && req.url === '/v1/responses') {
         const body = JSON.parse(raw);
-        const sys = body.messages?.[0]?.content || '';
+        const sys = body.instructions || '';
         const isMd = /Markdown/i.test(sys);
         const content = isMd
           ? '# 产品规格说明\n\n- **核心架构**：输入与 AI 参数解耦\n- **安全性**：密钥本机独立存储\n\n| 格式 | 支持 |\n| --- | --- |\n| HTML | 是 |\n| Markdown | 是 |'
           : '<!doctype html><html><head><style>.banner{color:#1d4ed8;padding:16px}</style></head><body><section class="banner"><h1>AI 生成发布页</h1><p>来自文本素材与提示词</p></section><script>evil()</script></body></html>';
-        res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content } }] }));
+        res.setHeader('Content-Type', 'text/event-stream');
+        const midpoint = Math.ceil(content.length / 2);
+        res.end([
+          'event: response.output_text.delta',
+          'data: ' + JSON.stringify({ type: 'response.output_text.delta', delta: content.slice(0, midpoint) }),
+          '',
+          'event: response.output_text.delta',
+          'data: ' + JSON.stringify({ type: 'response.output_text.delta', delta: content.slice(midpoint) }),
+          '',
+          'event: response.completed',
+          'data: ' + JSON.stringify({ type: 'response.completed', response: { output_text: content } }),
+          '',
+          'data: [DONE]'
+        ].join('\n'));
         return;
       }
       res.statusCode = 404;
@@ -126,6 +139,7 @@ const path = require('node:path');
     await page.locator('button[data-menu="ai"]').click();
     await page.getByRole('menuitem', { name: '模型服务商设置…', exact: true }).click();
     await page.locator('#provider-dialog[open]').waitFor();
+    await page.locator('#provider-protocol').selectOption('sub2api');
     await page.locator('#provider-base-url').fill(mockBaseUrl);
     await page.locator('#provider-api-key').fill('sk-e2e-secret-999');
     await page.locator('#provider-fetch-models').click();
@@ -167,13 +181,14 @@ const path = require('node:path');
     await page.locator('#ai-dialog[open]').waitFor();
     assert.equal(await page.locator('#ai-dialog textarea').count(), 0);
     await page.locator('#ai-node-name').fill('主力生成节点');
-    await page.locator('#ai-provider').selectOption('openai');
+    await page.locator('#ai-provider').selectOption('sub2api');
     await page.locator('#ai-model-select').selectOption('mock-gpt-4.1');
     assert.equal(await page.locator('#ai-model').inputValue(), 'mock-gpt-4.1');
     await page.locator('#ai-temperature').fill('0.35');
     await page.locator('#ai-top-p').fill('0.9');
     await page.locator('#ai-max-tokens').fill('2048');
-    await page.locator('#ai-reasoning').selectOption('medium');
+    assert.deepEqual(await page.locator('#ai-reasoning option').evaluateAll(options => options.map(option => option.value)), ['', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+    await page.locator('#ai-reasoning').selectOption('ultra');
     await page.locator('#ai-form button.primary').click();
     await page.locator('#ai-dialog').waitFor({ state: 'hidden' });
     await idle();
@@ -181,12 +196,12 @@ const path = require('node:path');
     const aiNode = (await state()).nodes.find(n => n.name === '主力生成节点');
     assert.equal(aiNode.content, undefined);
     assert.deepEqual(aiNode.aiConfig, {
-      providerId: 'openai',
+      providerId: 'sub2api',
       model: 'mock-gpt-4.1',
       temperature: 0.35,
       topP: 0.9,
       maxTokens: 2048,
-      reasoningEffort: 'medium',
+      reasoningEffort: 'ultra',
       timeoutSeconds: 120
     });
 
@@ -196,23 +211,23 @@ const path = require('node:path');
       await card(aiNode.id).click();
       await idle();
     }
-    assert.equal(apiCalls.filter(c => c.url === '/v1/chat/completions').length, 0);
+    assert.equal(apiCalls.filter(c => c.url === '/v1/responses').length, 0);
     console.log('PASS 输入节点（任务说明/提示词/文本）连入纯参数 AI 节点且不自动触发请求');
 
     // 5. 点击「运行生成 HTML 页面」：真实调用模型接口并生成净化后的 HTML 工程节点
     await context(card(aiNode.id), '运行生成 HTML 页面');
     await page.waitForFunction(() => window.kanban.state().nodes.some(n => n.kind === 'html'));
     await idle();
-    const chatCallsAfterHtml = apiCalls.filter(c => c.url === '/v1/chat/completions');
+    const chatCallsAfterHtml = apiCalls.filter(c => c.url === '/v1/responses');
     assert.equal(chatCallsAfterHtml.length, 1);
     assert.equal(chatCallsAfterHtml[0].headers.authorization, 'Bearer sk-e2e-secret-999');
     assert.equal(chatCallsAfterHtml[0].body.model, 'mock-gpt-4.1');
     assert.equal(chatCallsAfterHtml[0].body.temperature, 0.35);
-    assert.equal(chatCallsAfterHtml[0].body.max_tokens, 2048);
-    assert.equal(chatCallsAfterHtml[0].body.reasoning_effort, 'medium');
-    assert.match(chatCallsAfterHtml[0].body.messages[0].content, /保持结构清晰/);
-    assert.match(chatCallsAfterHtml[0].body.messages[1].content, /根据资料生成产品发布页/);
-    assert.match(chatCallsAfterHtml[0].body.messages[1].content, /Kanban Flow/);
+    assert.equal(chatCallsAfterHtml[0].body.max_output_tokens, 2048);
+    assert.deepEqual(chatCallsAfterHtml[0].body.reasoning, { effort: 'ultra' });
+    assert.match(chatCallsAfterHtml[0].body.instructions, /保持结构清晰/);
+    assert.match(chatCallsAfterHtml[0].body.input[0].content[0].text, /根据资料生成产品发布页/);
+    assert.match(chatCallsAfterHtml[0].body.input[0].content[0].text, /Kanban Flow/);
 
     const htmlOut = (await state()).nodes.find(n => n.kind === 'html');
     const htmlProject = await page.evaluate(id => window.studio.libraryProject(id), htmlOut.pageId);

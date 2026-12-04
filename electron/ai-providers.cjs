@@ -5,6 +5,7 @@ const { atomicWrite } = require('./storage.cjs');
 const Model = require('../renderer/mindmap-model.js');
 
 const DEFAULT_PROVIDERS = [
+  { id: 'sub2api', name: 'Sub2API', protocol: 'sub2api', baseUrl: 'https://your-sub2api-host.example/v1', builtin: true, models: [] },
   { id: 'openai', name: 'OpenAI / 兼容服务', protocol: 'openai', baseUrl: 'https://api.openai.com/v1', builtin: true, models: [] },
   { id: 'anthropic', name: 'Anthropic Claude', protocol: 'anthropic', baseUrl: 'https://api.anthropic.com/v1', builtin: true, models: [] },
   { id: 'deepseek', name: 'DeepSeek', protocol: 'openai', baseUrl: 'https://api.deepseek.com/v1', builtin: true, models: [] },
@@ -12,12 +13,16 @@ const DEFAULT_PROVIDERS = [
 ];
 
 function resolveEndpoints(protocol, rawUrl) {
-  if (!['openai', 'anthropic'].includes(protocol)) {
+  if (!['openai', 'anthropic', 'sub2api'].includes(protocol)) {
     throw new Error('不支持的模型协议类型。');
+  }
+  let input = String(rawUrl || '').trim();
+  if (!/^[a-z][a-z\d+.-]*:\/\//i.test(input)) {
+    input = (/^(?:localhost|127\.0\.0\.1)(?::|\/|$)/i.test(input) ? 'http://' : 'https://') + input;
   }
   let url;
   try {
-    url = new URL(String(rawUrl || '').trim());
+    url = new URL(input);
   } catch {
     throw new Error('请输入有效的 HTTP 或 HTTPS 服务商接口地址。');
   }
@@ -27,6 +32,7 @@ function resolveEndpoints(protocol, rawUrl) {
   let pathname = url.pathname.replace(/\/+$/, '');
   pathname = pathname
     .replace(/\/chat\/completions$/i, '')
+    .replace(/\/responses$/i, '')
     .replace(/\/messages$/i, '')
     .replace(/\/models$/i, '')
     .replace(/\/+$/, '');
@@ -39,8 +45,44 @@ function resolveEndpoints(protocol, rawUrl) {
     origin: url.origin,
     baseUrl,
     modelsUrl: baseUrl + '/models',
-    chatUrl: baseUrl + (protocol === 'anthropic' ? '/messages' : '/chat/completions')
+    responsesUrl: baseUrl + '/responses',
+    chatUrl: baseUrl + (protocol === 'anthropic' ? '/messages' : '/chat/completions'),
+    messagesUrl: baseUrl + '/messages'
   };
+}
+
+function extractResponsesText(payload) {
+  if (typeof payload?.output_text === 'string') return payload.output_text;
+  if (!Array.isArray(payload?.output)) return '';
+  return payload.output.flatMap(item => Array.isArray(item?.content) ? item.content : [])
+    .map(part => typeof part?.text === 'string' ? part.text : typeof part?.output_text === 'string' ? part.output_text : '')
+    .join('');
+}
+
+function parseResponsesSse(raw) {
+  const deltas = [];
+  let completed = null;
+  for (const line of String(raw || '').split(/\r?\n/)) {
+    if (!line.startsWith('data:')) continue;
+    const data = line.slice(5).trim();
+    if (!data || data === '[DONE]') continue;
+    let event;
+    try { event = JSON.parse(data); } catch { continue; }
+    if (event?.type === 'response.output_text.delta' && typeof event.delta === 'string') deltas.push(event.delta);
+    if (event?.type === 'response.completed') completed = event.response || event;
+    if (event?.type === 'error') throw new Error(event?.error?.message || event?.message || 'Sub2API 流式响应返回错误。');
+  }
+  return deltas.length ? deltas.join('') : extractResponsesText(completed);
+}
+
+async function readResponsesText(response) {
+  const contentType = response.headers?.get?.('content-type') || '';
+  if (typeof response.text === 'function') {
+    const raw = await response.text();
+    if (/text\/event-stream/i.test(contentType) || /^\s*(?:event:|data:)/m.test(raw)) return parseResponsesSse(raw);
+    try { return extractResponsesText(JSON.parse(raw)); } catch { throw new Error('模型接口返回的内容不是合法 JSON 或 SSE。'); }
+  }
+  try { return extractResponsesText(await response.json()); } catch { throw new Error('模型接口返回的内容不是合法 JSON 或 SSE。'); }
 }
 
 function unwrapCodeFence(raw, format) {
@@ -113,6 +155,11 @@ class AiProviderStore {
       const parsed = JSON.parse(await fs.readFile(this.file, 'utf8'));
       if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.providers)) {
         throw new Error('模型服务商配置文件格式无效。');
+      }
+      for (const builtin of DEFAULT_PROVIDERS) {
+        if (!parsed.providers.some(provider => provider?.id === builtin.id)) {
+          parsed.providers.push({ ...builtin, models: [...builtin.models] });
+        }
       }
       return parsed;
     } catch (error) {
@@ -325,6 +372,19 @@ class AiProviderStore {
         ...(validCfg.temperature !== null ? { temperature: validCfg.temperature } : {}),
         ...(validCfg.topP !== null ? { top_p: validCfg.topP } : {})
       };
+    } else if (protocol === 'sub2api') {
+      if (apiKey) headers.Authorization = 'Bearer ' + apiKey;
+      headers.Accept = 'text/event-stream, application/json';
+      requestBody = {
+        model: validCfg.model.trim(),
+        instructions: systemText,
+        input: [{ role: 'user', content: [{ type: 'input_text', text: userText }] }],
+        stream: true,
+        ...(validCfg.temperature !== null ? { temperature: validCfg.temperature } : {}),
+        ...(validCfg.topP !== null ? { top_p: validCfg.topP } : {}),
+        ...(validCfg.maxTokens !== null ? { max_output_tokens: validCfg.maxTokens } : {}),
+        ...(validCfg.reasoningEffort ? { reasoning: { effort: validCfg.reasoningEffort } } : {})
+      };
     } else {
       if (apiKey) headers.Authorization = 'Bearer ' + apiKey;
       requestBody = {
@@ -344,42 +404,66 @@ class AiProviderStore {
     const signals = [AbortSignal.timeout((validCfg.timeoutSeconds || 120) * 1000)];
     if (signal) signals.push(signal);
 
-    let response;
-    try {
-      response = await this.fetchImpl(endpoints.chatUrl, {
-        method: 'POST',
-        headers,
-        redirect: 'error',
-        signal: AbortSignal.any(signals),
-        body: JSON.stringify(requestBody)
-      });
-    } catch (error) {
-      if (signal?.aborted) throw new Error('已取消模型生成请求。');
-      if (error.name === 'TimeoutError') throw new Error('模型生成超时，可在 AI 节点参数中调大超时秒数。');
-      throw new Error('无法连接模型接口（' + endpoints.chatUrl + '）：请检查地址、密钥与网络。');
-    }
-
-    if (!response.ok) {
-      const explanations = { 401: 'API Key 无效或未配置', 403: '接口拒绝访问', 404: '接口路径或模型不存在', 429: '请求过于频繁或额度不足' };
-      throw new Error('模型接口返回 HTTP ' + response.status + '：' + (explanations[response.status] || '服务端请求失败') + '。');
-    }
-
-    let payload;
-    try {
-      payload = await response.json();
-    } catch {
-      throw new Error('模型接口返回的内容不是合法 JSON。');
-    }
-
     let rawText = '';
-    if (protocol === 'anthropic') {
-      rawText = Array.isArray(payload?.content)
-        ? payload.content.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n')
-        : '';
-    } else {
-      const msgContent = payload?.choices?.[0]?.message?.content;
-      if (typeof msgContent === 'string') rawText = msgContent;
-      else if (Array.isArray(msgContent)) rawText = msgContent.map(part => part?.text || '').join('');
+    const attempts = protocol === 'sub2api' ? [
+      { url: endpoints.responsesUrl, headers, body: requestBody, parser: 'responses' },
+      {
+        url: endpoints.chatUrl, headers, parser: 'openai',
+        body: {
+          model: validCfg.model.trim(), stream: false,
+          messages: [{ role: 'system', content: systemText }, { role: 'user', content: userText }],
+          ...(validCfg.temperature !== null ? { temperature: validCfg.temperature } : {}),
+          ...(validCfg.topP !== null ? { top_p: validCfg.topP } : {}),
+          ...(validCfg.maxTokens !== null ? { max_tokens: validCfg.maxTokens } : {}),
+          ...(validCfg.reasoningEffort ? { reasoning_effort: validCfg.reasoningEffort } : {})
+        }
+      },
+      {
+        url: endpoints.messagesUrl, headers: { ...headers, 'anthropic-version': '2023-06-01' }, parser: 'anthropic',
+        body: {
+          model: validCfg.model.trim(), max_tokens: validCfg.maxTokens || 4096, system: systemText,
+          messages: [{ role: 'user', content: userText }],
+          ...(validCfg.temperature !== null ? { temperature: validCfg.temperature } : {}),
+          ...(validCfg.topP !== null ? { top_p: validCfg.topP } : {})
+        }
+      }
+    ] : [{ url: endpoints.chatUrl, headers, body: requestBody, parser: protocol }];
+
+    for (let index = 0; index < attempts.length; index++) {
+      const attempt = attempts[index];
+      let response;
+      try {
+        response = await this.fetchImpl(attempt.url, {
+          method: 'POST', headers: attempt.headers, redirect: 'error',
+          signal: AbortSignal.any(signals), body: JSON.stringify(attempt.body)
+        });
+      } catch (error) {
+        if (signal?.aborted) throw new Error('已取消模型生成请求。');
+        if (error.name === 'TimeoutError') throw new Error('模型生成超时，可在 AI 节点参数中调大超时秒数。');
+        throw new Error('无法连接模型接口（' + attempt.url + '）：请检查地址、密钥与网络。');
+      }
+      if (!response.ok) {
+        if (protocol === 'sub2api' && response.status === 404 && index < attempts.length - 1) continue;
+        const explanations = { 401: 'API Key 无效或未配置', 403: '接口拒绝访问', 404: '接口路径或模型不存在', 429: '请求过于频繁或额度不足' };
+        throw new Error('模型接口返回 HTTP ' + response.status + '：' + (explanations[response.status] || '服务端请求失败') + '。');
+      }
+
+      if (attempt.parser === 'responses') {
+        rawText = await readResponsesText(response);
+      } else {
+        let payload;
+        try { payload = await response.json(); } catch { throw new Error('模型接口返回的内容不是合法 JSON。'); }
+        if (attempt.parser === 'anthropic') {
+          rawText = Array.isArray(payload?.content)
+            ? payload.content.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n')
+            : '';
+        } else {
+          const msgContent = payload?.choices?.[0]?.message?.content;
+          if (typeof msgContent === 'string') rawText = msgContent;
+          else if (Array.isArray(msgContent)) rawText = msgContent.map(part => part?.text || '').join('');
+        }
+      }
+      break;
     }
 
     if (!rawText.trim()) {
@@ -398,6 +482,8 @@ module.exports = {
   DEFAULT_PROVIDERS,
   AiProviderStore,
   resolveEndpoints,
+  extractResponsesText,
+  parseResponsesSse,
   unwrapCodeFence,
   buildMessages
 };
