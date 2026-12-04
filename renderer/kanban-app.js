@@ -660,9 +660,10 @@
     });
   }
 
-  let manualHtmlSourceId = null;
-  function openManualHtmlDialog(sourceAiNode) {
+  let manualHtmlSourceId = null, manualHtmlPoint = null;
+  function openManualHtmlDialog(sourceAiNode = null, point = null) {
     manualHtmlSourceId = sourceAiNode?.id || null;
+    manualHtmlPoint = point;
     $('manual-html-name').value = sourceAiNode ? (sourceAiNode.name + ' · HTML 页面').slice(0, 100) : 'HTML 页面';
     $('manual-html-text').value = '';
     $('manual-html-dialog').showModal();
@@ -680,7 +681,7 @@
       const pageId = await call(window.studio.createOutput({ name, html }));
       const before = snapshot();
       const src = node(manualHtmlSourceId);
-      const spot = nextFreeSpot(src ? { x: src.x + 280, y: src.y } : { x: 300, y: 120 });
+      const spot = nextFreeSpot(src ? { x: src.x + 280, y: src.y } : (manualHtmlPoint || { x: 300, y: 120 }));
       const outNode = { id: uuid(), kind: 'html', name, pageId, parentId: null, x: spot.x, y: spot.y, color: 'blue' };
       data.nodes.push(outNode);
       if (src) addFlowEdge(data, src.id, outNode.id);
@@ -692,7 +693,7 @@
   };
 
   // ==================== Markdown 输出文档（预览 + 编辑 + 导出 .md） ====================
-  let mdTargetId = null, mdSourceAiId = null;
+  let mdTargetId = null, mdSourceAiId = null, mdPoint = null;
 
   function setMdMode(mode) {
     $('md-workspace').dataset.mode = mode;
@@ -700,9 +701,10 @@
     if (mode !== 'edit') $('md-preview').innerHTML = MD.renderMarkdown($('md-source').value);
   }
 
-  function openMarkdownDialog(existingNode = null, sourceAiNode = null) {
+  function openMarkdownDialog(existingNode = null, sourceAiNode = null, point = null) {
     mdTargetId = existingNode?.id || null;
     mdSourceAiId = sourceAiNode?.id || null;
+    mdPoint = point;
     $('md-name').value = existingNode?.name || (sourceAiNode ? (sourceAiNode.name + ' · Markdown').slice(0, 100) : 'Markdown 文档');
     $('md-source').value = existingNode?.content || '';
     setMdMode(existingNode?.content ? 'preview' : 'split');
@@ -738,7 +740,7 @@
         Object.assign(node(mdTargetId), { name, content });
       } else {
         const src = node(mdSourceAiId);
-        const spot = nextFreeSpot(src ? { x: src.x + 280, y: src.y } : { x: 300, y: 120 });
+        const spot = nextFreeSpot(src ? { x: src.x + 280, y: src.y } : (mdPoint || { x: 300, y: 120 }));
         const created = { id: uuid(), kind: 'markdown', name, content, parentId: null, x: spot.x, y: spot.y, color: 'neutral' };
         data.nodes.push(created);
         if (src) addFlowEdge(data, src.id, created.id);
@@ -857,7 +859,10 @@
       ['新建任务说明输入…', () => openInputDialog('task', world(innerWidth * 0.28, innerHeight * 0.4))],
       ['新建提示词输入…', () => openInputDialog('prompt', world(innerWidth * 0.28, innerHeight * 0.52))],
       ['新建文本内容输入…', () => openInputDialog('text', world(innerWidth * 0.28, innerHeight * 0.64))],
-      ['新建 AI 节点…', () => openAiDialog(world(innerWidth * 0.52, innerHeight * 0.48))]
+      ['新建 AI 节点…', () => openAiDialog(world(innerWidth * 0.52, innerHeight * 0.48))],
+      null,
+      ['新建 HTML 输出节点…', () => openManualHtmlDialog(null, world(innerWidth * 0.76, innerHeight * 0.44))],
+      ['新建 Markdown 输出节点…', () => openMarkdownDialog(null, null, world(innerWidth * 0.76, innerHeight * 0.58))]
     ];
 
     if (selectedEdge && !has) return [['删除关系连线', erase], null, ...common.slice(0, 2)];
@@ -927,6 +932,9 @@
       ['新建输入节点（提示词）…', () => openInputDialog('prompt', point)],
       ['新建输入节点（文本内容）…', () => openInputDialog('text', point)],
       ['新建 AI 节点…', () => openAiDialog(point)],
+      null,
+      ['新建 HTML 输出节点…', () => openManualHtmlDialog(null, point)],
+      ['新建 Markdown 输出节点…', () => openMarkdownDialog(null, null, point)],
       null,
       ['模型服务商设置…', () => openProviderSettings()],
       null,

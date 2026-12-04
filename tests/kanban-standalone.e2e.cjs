@@ -261,7 +261,30 @@ const path = require('node:path');
     assert.match(await fs.readFile(exportedMdPath, 'utf8'), /# 产品规格说明/);
     console.log('PASS AI 节点真实生成 HTML 与 Markdown 文档、渲染预览及 .md 导出均通过');
 
-    // 7. 持久化与密钥不落导图文件校验
+    // 7. 不依赖 AI 节点，也可从画布空白处手动新建两类输出节点
+    await page.locator('#map').click({ button: 'right', position: { x: 24, y: 360 } });
+    await page.getByRole('menuitem', { name: '新建 HTML 输出节点…', exact: true }).click();
+    await page.locator('#manual-html-dialog[open]').waitFor();
+    await page.locator('#manual-html-name').fill('手动 HTML 输出');
+    await page.locator('#manual-html-text').fill('<main><h1>手动页面</h1></main>');
+    await page.locator('#manual-html-form button.primary').click();
+    await page.locator('#manual-html-dialog').waitFor({ state: 'hidden' });
+    await idle();
+
+    await page.locator('#map').click({ button: 'right', position: { x: 24, y: 420 } });
+    await page.getByRole('menuitem', { name: '新建 Markdown 输出节点…', exact: true }).click();
+    await page.locator('#markdown-dialog[open]').waitFor();
+    await page.locator('#md-name').fill('手动 Markdown 输出');
+    await page.locator('#md-source').fill('# 手动文档\n\n不需要先创建 AI 节点。');
+    await page.locator('#markdown-form button.primary').click();
+    await page.locator('#markdown-dialog').waitFor({ state: 'hidden' });
+    await idle();
+    const manualOutputs = (await state()).nodes.filter(n => n.name.startsWith('手动 '));
+    assert.deepEqual(manualOutputs.map(n => n.kind).sort(), ['html', 'markdown']);
+    assert.equal(apiCalls.filter(c => c.url === '/v1/responses').length, 2);
+    console.log('PASS 画布空白处可直接新建 HTML 与 Markdown 输出节点');
+
+    // 8. 持久化与密钥不落导图文件校验
     const saved = await state();
     await page.reload();
     await page.locator('body[data-ready="true"]').waitFor();
@@ -270,7 +293,7 @@ const path = require('node:path');
     const rawMindmap = await fs.readFile(path.join(userData, 'mindmap.json'), 'utf8');
     assert.doesNotMatch(rawMindmap, /sk-e2e-secret-999/);
     const disk = JSON.parse(rawMindmap);
-    assert.equal(disk.nodes.length, 9);
+    assert.equal(disk.nodes.length, 11);
     assert.deepEqual(errors, []);
     console.log('PASS 独立模式持久化 mindmap.json 与密钥隔离校验通过');
   } finally {
