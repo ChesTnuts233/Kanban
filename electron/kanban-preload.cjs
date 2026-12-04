@@ -1,5 +1,6 @@
 const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('studio', {
+  createOutput: input => ipcRenderer.invoke('kanban:create-output',input),
   mindmapLoad: () => ipcRenderer.invoke('mindmap:load'),
   mindmapSave: input => ipcRenderer.invoke('mindmap:save',input),
   mindmapExport: input => ipcRenderer.invoke('mindmap:export',input),

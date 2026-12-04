@@ -85,13 +85,48 @@ const path = require('node:path');
     assert.match(await page.locator('#toast').textContent(), /独立思维导图模式/);
     console.log('PASS 独立模式点击打开 HTML 编辑器给出清晰提示且不崩溃');
 
+    async function fillFlow(flowName, value) {
+      await page.locator('#flow-name').fill(flowName);
+      await page.locator('#flow-text').fill(value);
+      await page.locator('#flow-form button.primary').click();
+      await page.locator('#flow-dialog').waitFor({ state: 'hidden' });
+      await idle();
+    }
+    async function newFlow(label, flowName, value) {
+      await page.locator('#map').click({ button: 'right', position: { x: 8, y: 90 } });
+      await page.getByRole('menuitem', { name: label, exact: true }).click();
+      await fillFlow(flowName, value);
+      return (await state()).nodes.find(n => n.name === flowName);
+    }
+
+    const asset = await newFlow('新建素材节点', '需求', '验收用资料');
+    const ai = await newFlow('新建 AI 节点', '说明生成', '整理资料');
+    await context(card(asset.id), '连接到…');
+    await card(ai.id).click();
+    await idle();
+    await context(card(ai.id), '编辑任务说明');
+    assert.match(await page.locator('#flow-inputs').innerText(), /验收用资料/);
+    await page.locator('#flow-cancel').click();
+
+    await context(card(ai.id), '新建 HTML 输出…');
+    await fillFlow('说明页面', '<h1>验收页面</h1><script>bad()</script>');
+    const out = (await state()).nodes.find(n => n.name === '说明页面');
+    const project = await page.evaluate(id => window.studio.libraryProject(id), out.pageId);
+    assert.ok(project.ok);
+    assert.match(JSON.stringify(project.data.data), /验收页面/);
+    assert.doesNotMatch(JSON.stringify(project.data.data), /bad\(\)/);
+    await context(card(out.id), '编辑 HTML 页面');
+    await page.locator('#toast.error').filter({ hasText: 'HUB' }).waitFor();
+    assert.equal((await state()).nodes.length, 6);
+    console.log('PASS 素材输入、AI 节点和静态 HTML 页面持久化，未配置 HUB 时保留输出');
+
     const saved = await state();
     await page.reload();
     await page.locator('body[data-ready="true"]').waitFor();
     assert.deepEqual((await state()).nodes, saved.nodes);
     assert.deepEqual((await state()).edges, saved.edges);
     const disk = JSON.parse(await fs.readFile(path.join(userData, 'mindmap.json'), 'utf8'));
-    assert.equal(disk.nodes.length, 3);
+    assert.equal(disk.nodes.length, 6);
     assert.deepEqual(errors, []);
     console.log('PASS 独立模式持久化 mindmap.json 校验通过');
   } finally {

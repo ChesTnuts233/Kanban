@@ -62,12 +62,13 @@
     for (const n of visible) {
       const card=document.createElement('div');card.className='topic'+(!n.parentId?' root':'');card.dataset.id=n.id;card.dataset.color=n.color||'neutral';card.setAttribute('role','treeitem');card.tabIndex=0;card.setAttribute('aria-label',n.name);card.style.left=n.x+'px';card.style.top=n.y+'px';
       const label=document.createElement('span');label.className='topic-label';label.textContent=n.name;card.append(label);
+      if (n.kind==='ai'||n.kind==='asset') { const badge=document.createElement('span');badge.className='page-mark';badge.textContent=n.kind==='ai'?'AI':'素材';card.append(badge); }
       if (n.pageId) { const mark=document.createElement('span');mark.className='page-mark';mark.textContent='HTML';card.append(mark); }
       if (n.note) { const mark=document.createElement('span');mark.className='note-mark';mark.textContent='≡';mark.title=n.note;card.append(mark); }
       const port=document.createElement('span');port.className='port';port.title='拖到其他节点建立关系连线';card.append(port);
       const kids=data.nodes.filter(k=>k.parentId===n.id);
       if (kids.length) { const fold=document.createElement('span');fold.className='fold'+(!n.collapsed?' expanded':'');fold.textContent=n.collapsed?String(M.descendants(data,n.id).size-1):'−';fold.title=n.collapsed?'展开分支':'折叠分支';fold.onclick=e=>{e.stopPropagation();change(()=>n.collapsed=!n.collapsed);};card.setAttribute('aria-expanded',String(!n.collapsed));card.append(fold); }
-      card.ondblclick=e=>{ if(e.target.closest('.port,.fold')||busy)return;e.preventDefault();choose(n.id);n.pageId?openHtml(n.id):rename(n.id); };
+      card.ondblclick=e=>{ if(e.target.closest('.port,.fold')||busy)return;e.preventDefault();choose(n.id);rename(n.id); };
       nodeLayer.append(card);
     }
     $('empty').hidden=Boolean(data.nodes.length);selection();transform();
@@ -91,12 +92,49 @@
     const finish=cancel=>{if(done)return;done=true;const name=input.value.trim();editing=null;if(!cancel&&name&&name!==n.name)change(()=>node(id).name=name);else render();finishInteraction();};
     input.onkeydown=e=>{e.stopPropagation();if(e.key==='Enter'){e.preventDefault();finish(false);}if(e.key==='Escape'){e.preventDefault();finish(true);}};input.onblur=()=>finish(false);
   }
+  let flowDraft;
+  function flowDialog(kind,point,existing=null,source=null) {
+    flowDraft={kind,point,existing,source};
+    const title={asset:'素材',ai:'AI 节点',html:'HTML 页面'}[kind];
+    $('flow-title').textContent=(existing?'编辑':'新建')+title;
+    $('flow-name').value=existing?.name||(source?(source.name+' · HTML 页面').slice(0,100):title);
+    $('flow-caption').textContent={ai:'任务说明（手动填写）',asset:'输入素材（代码或资料）',html:'输出 HTML 正文（手动填写）'}[kind];
+    $('flow-text').maxLength=kind==='html'?1000000:100000;
+    $('flow-text').value=existing?.content||'';
+    const inputs=data.edges.filter(e=>e.target===existing?.id&&e.targetPort==='input').map(e=>node(e.source)).filter(Boolean);
+    $('flow-inputs').textContent=kind==='ai'?inputs.map(n=>n.name+'：'+n.content).join('\n\n'):'';
+    $('flow-dialog').showModal();
+    $('flow-name').focus();
+    $('flow-name').select();
+  }
+  $('flow-cancel').onclick=()=>$('flow-dialog').close();
+  $('flow-form').onsubmit=e=>{
+    e.preventDefault();
+    const {kind,existing,point,source}=flowDraft,name=$('flow-name').value.trim(),content=$('flow-text').value;
+    if(!name||busy)return;
+    run(async()=>{
+      const before=snapshot();
+      if(existing){Object.assign(node(existing.id),{name,content});}
+      else {
+        const n={id:uuid(),kind,name,parentId:null,...point,color:{ai:'purple',asset:'green',html:'blue'}[kind]};
+        while(data.nodes.some(k=>Math.abs(k.x-n.x)<190&&Math.abs(k.y-n.y)<65))n.y+=90;
+        if(kind==='html')n.pageId=await call(window.studio.createOutput({name,html:content}));
+        else n.content=content;
+        data.nodes.push(n);
+        if(source)addFlowEdge(data,source.id,n.id);
+      }
+      await persist(before);
+      $('flow-dialog').close();
+      if(!existing)fit();
+    });
+  };
+  function addFlowEdge(map,source,target){const edge=M.flowEdge(node(source),node(target));map.edges.push({id:uuid(),source,target,...edge});}
   function properties() { const n=one();if(!n)return;$('properties').dataset.id=n.id;$('node-name').value=n.name;$('node-color').value=n.color||'neutral';$('node-note').value=n.note||'';$('properties').showModal();$('node-name').focus(); }
   $('properties-cancel').onclick=()=>$('properties').close();
   $('properties-form').onsubmit=e=>{e.preventDefault();const id=$('properties').dataset.id,name=$('node-name').value.trim(),color=$('node-color').value,note=$('node-note').value;if(!name)return;change(()=>Object.assign(node(id),{name,color,note}));$('properties').close();};
   function erase() { const ids=[...selected],edgeId=selectedEdge;change(map=>{if(edgeId){map.edges=map.edges.filter(e=>e.id!==edgeId);selectedEdge=null;}else M.remove(map,ids);}); }
   function undo(redo=false) { run(async()=>{const from=redo?future:history,to=redo?history:future;if(!from.length)return;const before=snapshot(),target=from.at(-1);data={...M.clone(target),revision:data.revision};await persist(before,false);from.pop();to.push(before);}); }
-  function connect(source,target) { if(!source||source===target)return;change(map=>{if(map.edges.some(e=>[e.source,e.target].includes(source)&&[e.source,e.target].includes(target)))return;map.edges.push({id:uuid(),source,target,label:''});}); }
+  function connect(source,target) { if(!source||source===target)return;change(map=>{if(map.edges.some(e=>[e.source,e.target].includes(source)&&[e.source,e.target].includes(target)))return;addFlowEdge(map,source,target);}); }
   function beginLink(id) { linkSource=id;surface.classList.add('linking');toast('点击目标节点建立关系连线，Esc 取消'); }
   function cancelLink() {linkSource=null;surface.classList.remove('linking');drawEdges();}
   function openHtml(id) {
@@ -127,8 +165,15 @@
     if(kind==='properties')return [['节点属性…',properties,null,has],['重命名',()=>rename(n.id),'F2',has],['折叠 / 展开分支',()=>change(()=>n.collapsed=!n.collapsed),null,has],null,['打开 HTML 编辑器',()=>openHtml(n.id),null,has]];
     if(kind==='view')return [['适应画布',fit,'Ctrl 0'],['实际大小',()=>setZoom(1),'Ctrl 1'],['放大',()=>setZoom(zoom*1.2),'Ctrl +'],['缩小',()=>setZoom(zoom/1.2),'Ctrl −'],null,['展开全部',()=>change(map=>map.nodes.forEach(n=>n.collapsed=false))],['重新载入',()=>run(sync)],null,['操作说明',()=>toast('右键新建 · 拖动节点移动，落在其他节点上调整父级 · 拖动圆点连线 · 空白拖动框选 · 空格 / 中键平移 · 滚轮缩放')]];
     if(selectedEdge&&!has)return [['删除关系连线',erase],null,...common.slice(0,2)];
-    if(has)return [['新建子主题',()=>create(n.id,{x:n.x+260,y:n.y})],['新建同级主题',()=>create(n.parentId,{x:n.x,y:n.y+100})],null,['重命名',()=>rename(n.id),'F2'],['节点属性…',properties],['连接到…',()=>beginLink(n.id)],['折叠 / 展开分支',()=>change(()=>n.collapsed=!n.collapsed)],['断开父级连接',()=>change(()=>n.parentId=null),null,Boolean(n.parentId)],null,['打开 HTML 编辑器',()=>openHtml(n.id)],['删除所选',erase,'Delete']];
-    return [['新建主题',()=>create(null,point)],null,...common,['适应画布',fit,'Ctrl 0']];
+    if(has)return [
+      ...(n.kind==='ai'?[['编辑任务说明',()=>flowDialog('ai',n,n)],['新建 HTML 输出…',()=>flowDialog('html',{x:n.x+260,y:n.y},null,n)]]:n.kind==='asset'?[['编辑输入素材',()=>flowDialog('asset',n,n)]]:[]),
+      ...(n.pageId?[['编辑 HTML 页面',()=>openHtml(n.id)]]:[]),
+      ['新建子主题',()=>create(n.id,{x:n.x+260,y:n.y})],['新建同级主题',()=>create(n.parentId,{x:n.x,y:n.y+100})],null,
+      ['重命名',()=>rename(n.id),'F2'],['节点属性…',properties],['连接到…',()=>beginLink(n.id)],['折叠 / 展开分支',()=>change(()=>n.collapsed=!n.collapsed)],['断开父级连接',()=>change(()=>n.parentId=null),null,Boolean(n.parentId)],null,
+      ...(!n.kind&&!n.pageId?[['打开 HTML 编辑器',()=>openHtml(n.id)]]:[]),
+      ['删除所选',erase,'Delete']
+    ];
+    return [['新建主题',()=>create(null,point)],['新建素材节点',()=>flowDialog('asset',point)],['新建 AI 节点',()=>flowDialog('ai',point)],null,...common,['适应画布',fit,'Ctrl 0']];
   }
   document.querySelectorAll('[data-menu]').forEach(button=>button.onclick=()=>{const active=button.getAttribute('aria-expanded')==='true';closeMenu();if(active)return;const r=button.getBoundingClientRect();showMenu(menuItems(button.dataset.menu),r.left,r.bottom+4);button.setAttribute('aria-expanded','true');});
   document.addEventListener('pointerdown',e=>{if(!e.target.closest('#menu,[data-menu]'))closeMenu();});

@@ -4,6 +4,7 @@ Kanban 是独立运行在 HUB 四目录架构（`<HUB_HOME>/repos/dev.kanban.app
 
 - **HUB 工具 ID**：`dev.kanban.app`
 - **公开能力**：`open`（拉起/置顶窗口，支持开发态 `devTools` 选项）、`library`（节点与交互关系唯一目录写入）、`keepalive`（常驻续租）
+- **画布工作流**：支持思维导图主题树、**素材节点 → AI 节点 → HTML 输出页面** 连线编排；右键 HTML 输出节点选择「编辑 HTML 页面」可经 HUB 在 `dev.kanban.editor` 中打开同一份工程继续编辑。
 - **协作工具**：经 HUB 调度 `dev.kanban.editor`（HTML Editor）打开或生成 HTML 页面快照，自身不加载 GrapesJS。
 - **数据与缓存隔离**：运行期严格读写 `HUB_TOOL_DATA_DIR`（`userdata/dev.kanban.app/{dev,release}`）与 `HUB_TOOL_CACHE_DIR`。
 

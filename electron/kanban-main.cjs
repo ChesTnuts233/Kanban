@@ -57,6 +57,12 @@ if (hubMode) {
   process.on('disconnect',()=>mainWindow?.webContents.send('kanban:offline'));
 }
 function installKanbanHandlers() {
+  handle('kanban:create-output', async ({name,html}) => {
+    if (typeof name !== 'string' || !name.trim() || name.length > 100 || typeof html !== 'string' || html.length > 1000000) throw new Error('页面名称或 HTML 内容无效。');
+    const content = require('./html.cjs').sanitizeFragment(html);
+    const project = {format:'html-studio-v2',name,data:{pages:[{component:{tagName:'body',components:content}}]},js:'',activity:[]};
+    return (await library.create(project)).node.id;
+  });
   handle('mindmap:load', () => mindmap.load());
   handle('mindmap:save', input => mindmap.save(input));
   handle('mindmap:export', async input => {
@@ -86,6 +92,10 @@ function installKanbanHandlers() {
   handle('kanban:render',renderItems);
   handle('kanban:snapshot',async id=>{const node=await library.find(id);return (await renderItems([{id,project:(await readProject(node.path)).project}]))[0].page;});
   handle('kanban:open-editor',async input=>{
+    if(!hubMode && input?.action==='open'){
+      const bridge=require('./output-editor.cjs');
+      return bridge.openPage(await library.find(input.nodeId),await bridge.cli());
+    }
     if(!hubMode||!process.connected)throw new Error('当前为独立思维导图模式，连接 HUB 后即可打开 HTML 编辑器。');
     if(input.action==='open')await library.find(input.nodeId);
     const result=await channel.call('invoke',{capability:'dev.kanban.editor.open',input});refresh();return result;

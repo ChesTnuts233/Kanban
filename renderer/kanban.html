@@ -28,6 +28,15 @@
   </main>
   <div id="menu" role="menu" hidden></div>
   <div id="toast" role="status" hidden></div>
+  <dialog id="flow-dialog">
+    <form id="flow-form">
+      <h2 id="flow-title"></h2>
+      <pre id="flow-inputs" style="white-space:pre-wrap;max-height:10em;overflow:auto"></pre>
+      <label>名称<input id="flow-name" required maxlength="100"></label>
+      <label><span id="flow-caption"></span><textarea id="flow-text" rows="8"></textarea></label>
+      <div class="dialog-actions"><button type="button" id="flow-cancel">取消</button><button type="submit" class="primary">保存</button></div>
+    </form>
+  </dialog>
   <dialog id="properties">
     <form id="properties-form">
       <h2>节点属性</h2>
