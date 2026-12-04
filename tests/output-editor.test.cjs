@@ -46,8 +46,10 @@ test('输入（任务说明/提示词/文本）→ AI 节点 → HTML / Markdown
     { id: 'e4', source: 'a1', target: 'h1', ...M.flowEdge(ai, htmlOut) },
     { id: 'e5', source: 'a1', target: 'm1', ...M.flowEdge(ai, mdOut) }
   ];
-  const valid = M.validate({ ...M.empty(), nodes: [taskInput, promptInput, textInput, ai, htmlOut, mdOut, plainTopic], edges });
-  assert.equal(valid.edges.length, 5);
+  const valid = M.validate({ ...M.empty(), nodes: [taskInput, promptInput, textInput, ai, htmlOut, mdOut, plainTopic], edges: edges.slice(0, 4) });
+  assert.equal(valid.edges.length, 4);
+  assert.throws(() => M.validate({ ...M.empty(), nodes: [taskInput, promptInput, textInput, ai, htmlOut, mdOut], edges }), /只能连接一个输出/);
+  assert.equal(M.migrateLegacy({ ...M.empty(), nodes: [ai, htmlOut, mdOut], edges: edges.slice(3) }).edges.length, 1);
 
   // AI 节点内部禁止保存任务说明/提示词或密钥等非模型参数属性
   assert.throws(() => M.validate({ ...M.empty(), nodes: [{ ...ai, content: '夹带提示词' }] }), /仅保存模型提供商/);

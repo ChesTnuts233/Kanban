@@ -35,6 +35,11 @@ class PageLibrary {
     const value=await this.read();if(parentId&&!value.nodes.some(n=>n.id===parentId))throw new Error('上级页面已不存在。');
     await atomicWrite(file,JSON.stringify(valid,null,2));const node=await this.register(file,valid.name,parentId);return {node,...await readProject(file)};
   }
+  update(id,project){return this.mutate(async value=>{
+    const node=value.nodes.find(n=>n.id===id);if(!node)throw new Error('页面已不存在。');
+    const valid=validateProject(project);await atomicWrite(node.path,JSON.stringify(valid,null,2),true);
+    if(!node.alias)node.name=valid.name;node.updatedAt=new Date().toISOString();return {node:{...node},...await readProject(node.path)};
+  });}
   rename(id,name){return this.mutate(value=>{const node=value.nodes.find(n=>n.id===id);if(!node)throw new Error('页面已不存在。');if(typeof name!=='string'||!name.trim())throw new Error('请填写节点名称。');node.name=name.trim().slice(0,100);node.alias=true;return {...node};});}
   move(id,parentId){return this.mutate(value=>{
     const node=value.nodes.find(n=>n.id===id);if(!node)throw new Error('页面已不存在。');let current=parentId;

@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('studio', {
   runAi: input => ipcRenderer.invoke('kanban:run-ai',input),
   createOutput: input => ipcRenderer.invoke('kanban:create-output',input),
   importText: input => ipcRenderer.invoke('kanban:import-text',input),
+  importProject: input => ipcRenderer.invoke('kanban:import-project',input),
   exportMarkdown: input => ipcRenderer.invoke('kanban:export-markdown',input),
   mindmapLoad: () => ipcRenderer.invoke('mindmap:load'),
   mindmapSave: input => ipcRenderer.invoke('mindmap:save',input),

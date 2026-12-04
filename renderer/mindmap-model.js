@@ -10,6 +10,7 @@
   const roleLabels = { task: '任务说明', prompt: '提示词', text: '文本输入' };
   const effortLevels = ['', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
   const allowedAiConfigKeys = new Set(['providerId', 'model', 'temperature', 'topP', 'maxTokens', 'reasoningEffort', 'timeoutSeconds']);
+  const isOutput = node => node?.kind === 'html' || node?.kind === 'markdown';
 
   function defaultAiConfig(partial = {}) {
     return {
@@ -136,6 +137,13 @@
         }
       }
     }
+    const outputSources = new Set();
+    value.edges = value.edges.filter(edge => {
+      const source = index.get(edge.source), target = index.get(edge.target);
+      if (source?.kind !== 'ai' || !isOutput(target)) return true;
+      if (outputSources.has(source.id)) return false;
+      outputSources.add(source.id); return true;
+    });
     return value;
   }
 
@@ -195,7 +203,7 @@
         seen.add(parent); parent = index.get(parent).parentId;
       }
     }
-    const edgeIds = new Set(), pairs = new Set();
+    const edgeIds = new Set(), pairs = new Set(), outputSources = new Set();
     for (const edge of value.edges) {
       const pair = [edge.source, edge.target].sort().join(':');
       if (typeof edge.id !== 'string' || !edge.id || edgeIds.has(edge.id) || !ids.has(edge.source) || !ids.has(edge.target) || edge.source === edge.target || pairs.has(pair)) {
@@ -204,6 +212,10 @@
       if (edge.sourcePort || edge.targetPort || index.get(edge.source).kind || index.get(edge.target).kind) {
         const expected = flowEdge(index.get(edge.source), index.get(edge.target));
         if (edge.sourcePort !== expected.sourcePort || edge.targetPort !== expected.targetPort) throw new Error('端口不匹配。');
+      }
+      if (index.get(edge.source)?.kind === 'ai' && isOutput(index.get(edge.target))) {
+        if (outputSources.has(edge.source)) throw new Error('每个 AI 节点只能连接一个输出节点。');
+        outputSources.add(edge.source);
       }
       if (edge.label != null && (typeof edge.label !== 'string' || edge.label.length > 100)) throw new Error('连线名称不能超过 100 字。');
       edgeIds.add(edge.id); pairs.add(pair);

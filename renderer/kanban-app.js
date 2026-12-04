@@ -427,7 +427,7 @@
   };
 
   // ==================== AI 节点配置（仅提供商 + 模型 + 模型参数） ====================
-  let aiDraft = null;
+  let aiDraft = null, aiSubmitting = false;
 
   function refreshAiModelDropdown(providerId, currentModel = '') {
     const provider = providersCache.find(p => p.id === providerId);
@@ -506,12 +506,13 @@
 
   $('ai-form').onsubmit = e => {
     e.preventDefault();
-    if (!aiDraft || busy) return;
+    if (!aiDraft || aiSubmitting) return;
     const name = $('ai-node-name').value.trim();
     if (!name) return;
     const parseOptNum = raw => raw.trim() === '' ? null : Number(raw);
     const parseOptInt = raw => raw.trim() === '' ? null : Number.parseInt(raw, 10);
 
+    aiSubmitting = true;
     run(async () => {
       const aiConfig = M.validateAiConfig({
         providerId: $('ai-provider').value,
@@ -536,7 +537,7 @@
       await persist(before);
       $('ai-dialog').close();
       if (!aiDraft.existing) fit();
-    });
+    }).finally(() => { aiSubmitting = false; });
   };
 
   // ==================== 输入节点（任务说明 / 提示词 / 文本素材） ====================
@@ -585,6 +586,18 @@
     updateInputCharCount();
     toast('已导入文本文件：' + imported.fileName);
   });
+  $('input-import-project').onclick = () => run(async () => {
+    const imported = await call(window.studio.importProject({}));
+    if (!imported) return;
+    $('input-role').value = 'text';
+    $('input-caption').textContent = roleCaptions.text;
+    $('input-content').value = imported.content;
+    if (!$('input-name').value.trim() || Object.values(roleDefaultTitles).includes($('input-name').value.trim())) {
+      $('input-name').value = (imported.name + ' · 工程源码').slice(0, 100);
+    }
+    updateInputCharCount();
+    toast('已导入工程源码：' + imported.includedCount + '/' + imported.fileCount + ' 个文件正文');
+  });
 
   $('input-form').onsubmit = e => {
     e.preventDefault();
@@ -620,8 +633,18 @@
   };
 
   // ==================== AI 运行生成与手动新建 HTML/Markdown 输出 ====================
+  function connectedOutputFor(aiId, map = data) {
+    const edge = map.edges.find(item => item.source === aiId && item.sourcePort === 'output');
+    const target = edge && map.nodes.find(item => item.id === edge.target);
+    return target?.kind === 'html' || target?.kind === 'markdown' ? target : null;
+  }
+
   function addFlowEdge(map, sourceId, targetId) {
-    const edge = M.flowEdge(map.nodes.find(n => n.id === sourceId), map.nodes.find(n => n.id === targetId));
+    const source = map.nodes.find(n => n.id === sourceId), target = map.nodes.find(n => n.id === targetId);
+    if (source?.kind === 'ai' && (target?.kind === 'html' || target?.kind === 'markdown') && connectedOutputFor(sourceId, map)) {
+      throw new Error('每个 AI 节点只能连接一个输出节点；请先断开原输出。');
+    }
+    const edge = M.flowEdge(source, target);
     map.edges.push({ id: uuid(), source: sourceId, target: targetId, ...edge });
   }
 
@@ -629,6 +652,8 @@
     run(async () => {
       const aiNode = node(aiId);
       if (!aiNode || aiNode.kind !== 'ai') return;
+      const existingOutput = connectedOutputFor(aiId);
+      const effectiveFormat = existingOutput?.kind === 'markdown' ? 'markdown' : existingOutput?.kind === 'html' ? 'html' : outputFormat;
       const inputs = connectedInputsFor(aiId).map(n => ({
         role: n.inputRole,
         name: n.name,
@@ -637,16 +662,25 @@
       if (!inputs.length) {
         throw new Error('请先将至少一个输入节点（任务说明、提示词或文本内容）连接到该 AI 节点。');
       }
-      const suffix = outputFormat === 'markdown' ? ' · Markdown' : ' · HTML 页面';
-      const outName = (aiNode.name + suffix).slice(0, 100);
-      toast(`正在调用模型 ${aiNode.aiConfig?.model || ''} 生成 ${outputFormat === 'markdown' ? 'Markdown' : 'HTML'}…`);
+      const suffix = effectiveFormat === 'markdown' ? ' · Markdown' : ' · HTML 页面';
+      const outName = existingOutput?.name || (aiNode.name + suffix).slice(0, 100);
+      toast('正在调用模型 ' + (aiNode.aiConfig?.model || '') + ' ' + (existingOutput ? '更新' : '生成') + ' ' + (effectiveFormat === 'markdown' ? 'Markdown' : 'HTML') + '…');
       const generated = await call(window.studio.runAi({
         name: outName,
-        outputFormat,
+        outputFormat: effectiveFormat,
         aiConfig: aiNode.aiConfig,
-        inputs
+        inputs,
+        ...(existingOutput?.kind === 'html' ? { targetPageId: existingOutput.pageId } : {})
       }));
       const before = snapshot();
+      if (existingOutput) {
+        if (existingOutput.kind === 'markdown') existingOutput.content = generated.content;
+        existingOutput.name = generated.name;
+        await persist(before);
+        choose(existingOutput.id);
+        toast(existingOutput.kind === 'markdown' ? '已更新 Markdown 输出文档' : '已更新已连接的 HTML 页面');
+        return;
+      }
       const spot = nextFreeSpot({ x: aiNode.x + 280, y: aiNode.y });
       const outNode = generated.outputFormat === 'html'
         ? { id: uuid(), kind: 'html', name: generated.name, pageId: generated.pageId, parentId: null, x: spot.x, y: spot.y, color: 'blue' }
@@ -662,6 +696,7 @@
 
   let manualHtmlSourceId = null, manualHtmlPoint = null;
   function openManualHtmlDialog(sourceAiNode = null, point = null) {
+    if (sourceAiNode && connectedOutputFor(sourceAiNode.id)) { toast('该 AI 节点已有输出，请直接运行以更新现有输出。'); return; }
     manualHtmlSourceId = sourceAiNode?.id || null;
     manualHtmlPoint = point;
     $('manual-html-name').value = sourceAiNode ? (sourceAiNode.name + ' · HTML 页面').slice(0, 100) : 'HTML 页面';
@@ -702,6 +737,7 @@
   }
 
   function openMarkdownDialog(existingNode = null, sourceAiNode = null, point = null) {
+    if (sourceAiNode && connectedOutputFor(sourceAiNode.id)) { toast('该 AI 节点已有输出，请直接运行以更新现有输出。'); return; }
     mdTargetId = existingNode?.id || null;
     mdSourceAiId = sourceAiNode?.id || null;
     mdPoint = point;
@@ -869,9 +905,11 @@
 
     if (has) {
       if (n.kind === 'ai') {
+        const existingOutput = connectedOutputFor(n.id);
         return [
-          ['运行生成 HTML 页面', () => runAiNode(n.id, 'html')],
-          ['运行生成 Markdown 文档', () => runAiNode(n.id, 'markdown')],
+          ...(existingOutput
+            ? [['运行并更新已连接的 ' + (existingOutput.kind === 'markdown' ? 'Markdown' : 'HTML') + ' 输出', () => runAiNode(n.id, existingOutput.kind)]]
+            : [['运行生成 HTML 页面', () => runAiNode(n.id, 'html')], ['运行生成 Markdown 文档', () => runAiNode(n.id, 'markdown')]]),
           null,
           ['配置模型与参数…', () => openAiDialog(n, n)],
           ['连接到…', () => beginLink(n.id)],

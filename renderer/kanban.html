@@ -140,7 +140,10 @@
     <form id="input-form">
       <div class="dialog-header-row">
         <h2 id="input-dialog-title">新建输入节点</h2>
-        <button type="button" id="input-import-file" class="ghost-btn">从文件导入文本…</button>
+        <div class="inline-row">
+          <button type="button" id="input-import-file" class="ghost-btn">从文件导入文本…</button>
+          <button type="button" id="input-import-project" class="ghost-btn">从工程目录导入源码…</button>
+        </div>
       </div>
       <div class="field-grid">
         <label>输入角色
@@ -159,7 +162,7 @@
           <span id="input-caption">输入内容</span>
           <small id="input-char-count" class="muted-note">0 字</small>
         </span>
-        <textarea id="input-content" rows="9" maxlength="200000" placeholder="填写任务说明、系统提示词，或粘贴/导入需要交给 AI 处理的文本内容"></textarea>
+        <textarea id="input-content" rows="9" maxlength="200000" placeholder="填写任务说明、系统提示词，或显式导入需要交给 AI 处理的文件/工程源码"></textarea>
       </label>
       <div class="dialog-actions">
         <button type="button" id="input-cancel">取消</button>

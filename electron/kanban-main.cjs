@@ -63,13 +63,14 @@ function installKanbanHandlers() {
   handle('providers:save', input => aiProviders.saveProvider(input));
   handle('providers:remove', providerId => aiProviders.removeProvider(providerId));
   handle('providers:models', input => aiProviders.fetchModels(input));
-  handle('kanban:run-ai', async ({name, outputFormat, aiConfig, inputs}) => {
+  handle('kanban:run-ai', async ({name, outputFormat, aiConfig, inputs, targetPageId}) => {
     const safeName = typeof name === 'string' && name.trim() ? name.trim().slice(0, 100) : (outputFormat === 'markdown' ? 'AI Markdown 文档' : 'AI HTML 页面');
     const generated = await aiProviders.generate({aiConfig, outputFormat, inputs});
     if (generated.outputFormat === 'html') {
       const content = require('./html.cjs').prepareHtmlOutput(generated.content);
       const project = {format:'html-studio-v2',name:safeName,data:{pages:[{component:{tagName:'body',components:content}}]},js:'',activity:[]};
-      return {outputFormat:'html', pageId:(await library.create(project)).node.id, name:safeName};
+      const saved=typeof targetPageId==='string'&&targetPageId?await library.update(targetPageId,project):await library.create(project);
+      return {outputFormat:'html', pageId:saved.node.id, name:safeName, updated:Boolean(targetPageId)};
     }
     return {outputFormat:'markdown', content:generated.content, name:safeName};
   });
@@ -102,6 +103,19 @@ function installKanbanHandlers() {
     const content = raw.toString('utf8');
     if (content.length > 200000) throw new Error('输入文本不能超过 200000 字。');
     return {name: path.basename(file, path.extname(file)).slice(0, 100), fileName: path.basename(file), content};
+  });
+  handle('kanban:import-project', async ({directoryPath} = {}) => {
+    let directory = null;
+    if (process.env.STUDIO_TEST_USER_DATA && typeof directoryPath === 'string' && path.isAbsolute(directoryPath)) {
+      directory = directoryPath;
+    } else if (process.env.STUDIO_TEST_USER_DATA && process.env.STUDIO_TEST_PROJECT_DIR) {
+      directory = process.env.STUDIO_TEST_PROJECT_DIR;
+    } else {
+      const result = await dialog.showOpenDialog(mainWindow, {title:'导入工程源码目录',properties:['openDirectory']});
+      if (result.canceled || !result.filePaths?.[0]) return null;
+      directory = result.filePaths[0];
+    }
+    return require('./project-context.cjs').importProjectDirectory(directory);
   });
   handle('kanban:export-markdown', async ({name, content, targetPath} = {}) => {
     if (typeof content !== 'string' || content.length > 500000) throw new Error('Markdown 文档内容无效。');
