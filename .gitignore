@@ -1,6 +1,7 @@
 node_modules/
 release/
 .build-cache/
+.debug/
 .runtime-test/
 .runtime-data/
 .runtime-cache/

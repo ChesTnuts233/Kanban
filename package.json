@@ -11,6 +11,8 @@
   "scripts": {
     "postinstall": "node node_modules/electron/install.js",
     "start": "electron .",
+    "debug": "powershell -NoProfile -ExecutionPolicy Bypass -File ./Start-KanbanDebug.ps1",
+    "debug:mac": "./start-kanban-debug.sh",
     "test": "node --test tests/*.test.cjs",
     "test:standalone": "node tests/kanban-standalone.e2e.cjs",
     "icons": "node scripts/icon.cjs",

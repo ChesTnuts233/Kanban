@@ -43,7 +43,16 @@ if (hubMode) {
     if(!['list','links','find'].includes(input.method))refresh();
     return result;
   });
-  channel.handle('open',async()=>{if(!mainWindow)await createKanbanWindow();if(mainWindow.isMinimized())mainWindow.restore();mainWindow.show();mainWindow.focus();return {status:'ready'};});
+  channel.handle('open',async({input} = {})=>{
+    if(!mainWindow)await createKanbanWindow();
+    if(mainWindow.isMinimized())mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    if(input?.devTools && !app.isPackaged && !mainWindow.webContents.isDevToolsOpened()){
+      mainWindow.webContents.openDevTools({mode:'detach'});
+    }
+    return {status:'ready'};
+  });
   channel.handle('saved',async data=>{const node=await library.find(data.nodeId);if(library.pathKey(node.path)===library.pathKey(data.path)){refresh();mainWindow?.webContents.send('kanban:saved',{nodeId:node.id,name:data.name});}return true;});
   process.on('disconnect',()=>mainWindow?.webContents.send('kanban:offline'));
 }
@@ -97,6 +106,13 @@ async function createKanbanWindow() {
   mainWindow.on('closed',()=>{for(const win of previews)win.close();mainWindow=null;});
   await mainWindow.loadFile(indexPath);
   if (!hubMode && !process.env.STUDIO_TEST_USER_DATA) mainWindow.show();
+  if (debugMode) {
+    if (process.env.STUDIO_DEBUG_DEVTOOLS !== '0') {
+      mainWindow.webContents.once('devtools-opened', () => console.info('[Kanban Debug] DevTools opened'));
+      mainWindow.webContents.openDevTools({ mode: 'detach' });
+    }
+    console.info('[Kanban Debug] ready; hubMode=' + hubMode + '; userData=' + app.getPath('userData'));
+  }
 }
 if (!hubMode && !process.env.STUDIO_TEST_USER_DATA && !app.requestSingleInstanceLock()) app.quit();
 else {
