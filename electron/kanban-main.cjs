@@ -16,7 +16,7 @@ if (hubMode) app.setPath('userData',path.resolve(process.env.STUDIO_TOOL_DATA));
 else if (process.env.STUDIO_TEST_USER_DATA) app.setPath('userData',path.resolve(process.env.STUDIO_TEST_USER_DATA));
 else if (debugMode && process.env.STUDIO_DEBUG_USER_DATA) app.setPath('userData',path.resolve(process.env.STUDIO_DEBUG_USER_DATA));
 const indexPath=path.join(__dirname,'../renderer/kanban.html');
-const appIconPath=path.join(__dirname,process.platform==='win32'?'../assets/icon.ico':'../assets/icon.png');
+const appIconPath=path.join(__dirname,'../assets/'+(app.isPackaged?'icon':'icon-debug')+(process.platform==='win32'?'.ico':'.png'));
 let library, mindmap, aiProviders, mainWindow, previewSessionReady=false, quitting=false, desktopReady=false;
 const previews=new Set();
 const allowedMethods = new Set(['list','links','find','register','rename','move','remove','connect','disconnect']);
