@@ -16,6 +16,7 @@ if (hubMode) app.setPath('userData',path.resolve(process.env.STUDIO_TOOL_DATA));
 else if (process.env.STUDIO_TEST_USER_DATA) app.setPath('userData',path.resolve(process.env.STUDIO_TEST_USER_DATA));
 else if (debugMode && process.env.STUDIO_DEBUG_USER_DATA) app.setPath('userData',path.resolve(process.env.STUDIO_DEBUG_USER_DATA));
 const indexPath=path.join(__dirname,'../renderer/kanban.html');
+const appIconPath=path.join(__dirname,process.platform==='win32'?'../assets/icon.ico':'../assets/icon.png');
 let library, mindmap, aiProviders, mainWindow, previewSessionReady=false, quitting=false, desktopReady=false;
 const previews=new Set();
 const allowedMethods = new Set(['list','links','find','register','rename','move','remove','connect','disconnect']);
@@ -162,7 +163,7 @@ function installKanbanHandlers() {
 }
 async function createKanbanWindow() {
   let closing = false;
-  mainWindow=new BrowserWindow({title:'Kanban',width:1320,height:900,minWidth:540,minHeight:360,frame:false,backgroundColor:'#f8f9fc',show:false,icon:path.join(__dirname,process.platform==='win32'?'../assets/icon.ico':'../assets/icon.png'),webPreferences:{preload:path.join(__dirname,'kanban-preload.cjs'),sandbox:true,contextIsolation:true,nodeIntegration:false}});
+  mainWindow=new BrowserWindow({title:'Kanban',width:1320,height:900,minWidth:540,minHeight:360,frame:false,backgroundColor:'#f8f9fc',show:false,icon:appIconPath,webPreferences:{preload:path.join(__dirname,'kanban-preload.cjs'),sandbox:true,contextIsolation:true,nodeIntegration:false}});
   mainWindow.on('close', event => {
     if (closing) return;
     event.preventDefault();
@@ -198,6 +199,7 @@ else {
     app.on('before-quit', () => { quitting = true; });
   }
   app.whenReady().then(async()=>{
+    app.dock?.setIcon(appIconPath);
     installKanbanHandlers(); installLibraryHandlers();
     const template = kanbanMenuTemplate(process.platform, action => {
       if (mainWindow && BrowserWindow.getFocusedWindow() === mainWindow) mainWindow.webContents.send('kanban:menu', action);
@@ -264,7 +266,7 @@ function installLibraryHandlers() {
 async function openPreview(html,name) {
     const file = path.join(app.getPath('temp'), 'html-studio-' + crypto.randomUUID() + '.html');
     await fs.writeFile(file, html, 'utf8');
-    const win = new BrowserWindow({ title: (name || '页面') + ' · 预览', width: 1120, height: 800, show: !process.env.STUDIO_TEST_USER_DATA, autoHideMenuBar: true, webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, partition: 'studio-preview' } });
+    const win = new BrowserWindow({ title: (name || '页面') + ' · 预览', width: 1120, height: 800, show: !process.env.STUDIO_TEST_USER_DATA, autoHideMenuBar: true, icon: appIconPath, webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, partition: 'studio-preview' } });
     previews.add(win);
     if (!previewSessionReady) { win.webContents.session.on('will-download', event => event.preventDefault()); previewSessionReady = true; }
     win.webContents.session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));

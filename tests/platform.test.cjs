@@ -26,6 +26,9 @@ test('Mac 原生菜单保留文字剪贴板并分发思维导图命令', () => {
 });
 
 test('Mac 图标具有可解析的 ICNS 容器和 1024 像素图层', () => {
+  const mainSource = fs.readFileSync(path.join(__dirname, '../electron/kanban-main.cjs'), 'utf8');
+  assert.match(mainSource, /process\.platform==='win32'\?'\.\.\/assets\/icon\.ico':'\.\.\/assets\/icon\.png'/);
+  assert.match(mainSource, /app\.dock\?\.setIcon\(appIconPath\)/);
   const icon = fs.readFileSync(path.join(__dirname, '../assets/icon.icns'));
   assert.equal(icon.toString('ascii', 0, 4), 'icns');
   assert.equal(icon.readUInt32BE(4), icon.length);
