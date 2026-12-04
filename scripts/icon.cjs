@@ -2,6 +2,17 @@ const fs = require('node:fs');
 const path = require('node:path');
 const zlib = require('node:zlib');
 // 直接生成自有品牌图标，无外部素材、字体或图片依赖。
+function roundedRect(x, y, left, top, right, bottom, radius) {
+  const cx = Math.max(left + radius, Math.min(right - radius, x));
+  const cy = Math.max(top + radius, Math.min(bottom - radius, y));
+  return (x - cx) ** 2 + (y - cy) ** 2 <= radius ** 2;
+}
+function segmentDistance(x, y, x1, y1, x2, y2) {
+  const dx = x2 - x1, dy = y2 - y1;
+  const lengthSquared = dx * dx + dy * dy;
+  const t = lengthSquared ? Math.max(0, Math.min(1, ((x - x1) * dx + (y - y1) * dy) / lengthSquared)) : 0;
+  return Math.hypot(x - (x1 + t * dx), y - (y1 + t * dy));
+}
 function pngAt(size, yellowMask = false) {
 const raw = Buffer.alloc((size * 4 + 1) * size);
 for (let py = 0; py < size; py++) for (let px = 0; px < size; px++) {
@@ -9,8 +20,22 @@ for (let py = 0; py < size; py++) for (let px = 0; px < size; px++) {
   const offset = py * (size * 4 + 1) + 1 + px * 4;
   const cx = Math.max(44, Math.min(211, x)); const cy = Math.max(44, Math.min(211, y));
   const inside = (x - cx) ** 2 + (y - cy) ** 2 <= 44 ** 2;
-  const letter = (x >= 66 && x <= 88 && y >= 50 && y <= 199) || (x >= 88 && x <= 148 && y >= 108 && y <= 131) || (x >= 130 && x <= 152 && y >= 122 && y <= 199) || ((x - 183) ** 2 + (y - 188) ** 2 <= 12 ** 2);
-  const baseColor = letter ? [239, 244, 221] : [38, 90, 69];
+  const blend = y / 256;
+  let baseColor = [
+    Math.round(59 * (1 - blend) + 29 * blend),
+    Math.round(130 * (1 - blend) + 78 * blend),
+    Math.round(246 * (1 - blend) + 216 * blend)
+  ];
+  const connector = [
+    [96, 128, 128, 128], [128, 128, 148, 76],
+    [128, 128, 152, 128], [128, 128, 148, 180]
+  ].some(([x1, y1, x2, y2]) => segmentDistance(x, y, x1, y1, x2, y2) <= 4);
+  if (connector) baseColor = [191, 219, 254];
+  if (roundedRect(x, y, 44, 102, 96, 154, 12)) baseColor = [255, 255, 255];
+  if (roundedRect(x, y, 144, 56, 208, 96, 10)) baseColor = [239, 246, 255];
+  if (roundedRect(x, y, 152, 108, 212, 148, 10)) baseColor = [219, 234, 254];
+  if (roundedRect(x, y, 144, 160, 208, 200, 10)) baseColor = [239, 246, 255];
+  if ((x - 70) ** 2 + (y - 128) ** 2 <= 9 ** 2) baseColor = [37, 99, 235];
   const maskColor = [255, 193, 7];
   const color = yellowMask ? baseColor.map((value, index) => Math.round(value * 0.55 + maskColor[index] * 0.45)) : baseColor;
   raw[offset] = color[0]; raw[offset + 1] = color[1]; raw[offset + 2] = color[2]; raw[offset + 3] = inside ? 255 : 0;
