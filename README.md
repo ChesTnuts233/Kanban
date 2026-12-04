@@ -4,7 +4,10 @@ Kanban 是独立运行在 HUB 四目录架构（`<HUB_HOME>/repos/dev.kanban.app
 
 - **HUB 工具 ID**：`dev.kanban.app`
 - **公开能力**：`open`（拉起/置顶窗口，支持开发态 `devTools` 选项）、`library`（节点与交互关系唯一目录写入）、`keepalive`（常驻续租）
-- **画布工作流**：支持思维导图主题树、**素材节点 → AI 节点 → HTML 输出页面** 连线编排；右键 HTML 输出节点选择「编辑 HTML 页面」可经 HUB 在 `dev.kanban.editor` 中打开同一份工程继续编辑。
+- **画布与 AI 节点工作流**：
+  - **输入节点**（`kind: "input"`）：支持 **任务说明**、**提示词 (Prompt)**、**文本内容 / 素材** 三种角色，可直接输入或从本地文本/代码文件导入。
+  - **AI 节点**（`kind: "ai"`）：内部严格仅保存 **模型提供商**、**选择的模型** 与 **模型参数**（`temperature`、`topP`、`maxTokens`、`reasoningEffort`、`timeoutSeconds`）；服务商 Base URL、API Key（本机加密存储，不落入 `.kanban` 文件）与 `/models` 列表拉取统一在顶栏「模型服务 → 模型服务商设置…」中管理。
+  - **输出文档节点**（限定为 **HTML 页面** 与 **Markdown 文档**）：点击 AI 节点「运行生成 HTML 页面 / Markdown 文档」真实调用模型产出（也保留离线手动新建输出）；HTML 输出可右键经 HUB 在 `dev.kanban.editor` 中打开同一份工程编辑，Markdown 输出内置安全渲染预览、对照编辑与 `.md` 导出。
 - **协作工具**：经 HUB 调度 `dev.kanban.editor`（HTML Editor）打开或生成 HTML 页面快照，自身不加载 GrapesJS。
 - **数据与缓存隔离**：运行期严格读写 `HUB_TOOL_DATA_DIR`（`userdata/dev.kanban.app/{dev,release}`）与 `HUB_TOOL_CACHE_DIR`。
 

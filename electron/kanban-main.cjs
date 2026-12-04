@@ -1,4 +1,4 @@
-const {app,BrowserWindow,ipcMain,dialog,Menu} = require('electron');
+const {app,BrowserWindow,ipcMain,dialog,Menu,safeStorage} = require('electron');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -7,6 +7,7 @@ const {PageLibrary} = require('./library.cjs');
 const {atomicWrite,validateProject,readProject} = require('./storage.cjs');
 const {buildLinkedHtml} = require('./interaction.cjs');
 const {kanbanMenuTemplate} = require('./menu.cjs');
+const {AiProviderStore} = require('./ai-providers.cjs');
 if (process.env.STUDIO_TOOL_ROLE === 'kanban' && !process.connected) throw new Error('请通过 HUB 打开 Kanban');
 const hubMode = Boolean(process.connected && process.env.STUDIO_TOOL_ROLE === 'kanban');
 const channel = hubMode ? require('./tool-channel.cjs').createChannel(process) : null;
@@ -15,7 +16,7 @@ if (hubMode) app.setPath('userData',path.resolve(process.env.STUDIO_TOOL_DATA));
 else if (process.env.STUDIO_TEST_USER_DATA) app.setPath('userData',path.resolve(process.env.STUDIO_TEST_USER_DATA));
 else if (debugMode && process.env.STUDIO_DEBUG_USER_DATA) app.setPath('userData',path.resolve(process.env.STUDIO_DEBUG_USER_DATA));
 const indexPath=path.join(__dirname,'../renderer/kanban.html');
-let library, mindmap, mainWindow, previewSessionReady=false, quitting=false, desktopReady=false;
+let library, mindmap, aiProviders, mainWindow, previewSessionReady=false, quitting=false, desktopReady=false;
 const previews=new Set();
 const allowedMethods = new Set(['list','links','find','register','rename','move','remove','connect','disconnect']);
 function trusted(event) { return event.sender === mainWindow?.webContents && event.senderFrame?.url === pathToFileURL(indexPath).href; }
@@ -57,11 +58,67 @@ if (hubMode) {
   process.on('disconnect',()=>mainWindow?.webContents.send('kanban:offline'));
 }
 function installKanbanHandlers() {
+  handle('providers:list', () => aiProviders.list());
+  handle('providers:save', input => aiProviders.saveProvider(input));
+  handle('providers:remove', providerId => aiProviders.removeProvider(providerId));
+  handle('providers:models', input => aiProviders.fetchModels(input));
+  handle('kanban:run-ai', async ({name, outputFormat, aiConfig, inputs}) => {
+    const safeName = typeof name === 'string' && name.trim() ? name.trim().slice(0, 100) : (outputFormat === 'markdown' ? 'AI Markdown 文档' : 'AI HTML 页面');
+    const generated = await aiProviders.generate({aiConfig, outputFormat, inputs});
+    if (generated.outputFormat === 'html') {
+      const content = require('./html.cjs').prepareHtmlOutput(generated.content);
+      const project = {format:'html-studio-v2',name:safeName,data:{pages:[{component:{tagName:'body',components:content}}]},js:'',activity:[]};
+      return {outputFormat:'html', pageId:(await library.create(project)).node.id, name:safeName};
+    }
+    return {outputFormat:'markdown', content:generated.content, name:safeName};
+  });
   handle('kanban:create-output', async ({name,html}) => {
     if (typeof name !== 'string' || !name.trim() || name.length > 100 || typeof html !== 'string' || html.length > 1000000) throw new Error('页面名称或 HTML 内容无效。');
-    const content = require('./html.cjs').sanitizeFragment(html);
-    const project = {format:'html-studio-v2',name,data:{pages:[{component:{tagName:'body',components:content}}]},js:'',activity:[]};
+    const content = require('./html.cjs').prepareHtmlOutput(html);
+    const project = {format:'html-studio-v2',name:name.trim(),data:{pages:[{component:{tagName:'body',components:content}}]},js:'',activity:[]};
     return (await library.create(project)).node.id;
+  });
+  handle('kanban:import-text', async ({filePath} = {}) => {
+    let file = null;
+    if (process.env.STUDIO_TEST_USER_DATA && typeof filePath === 'string' && path.isAbsolute(filePath)) {
+      file = filePath;
+    } else {
+      const result = await dialog.showOpenDialog(mainWindow, {
+        title: '导入输入文本文件',
+        properties: ['openFile'],
+        filters: [
+          {name: '文本、Markdown 与代码文件', extensions: ['md','markdown','txt','json','html','css','js','ts','jsx','tsx','py','rs','go','yaml','yml','toml','csv','xml','sql','sh','ps1']},
+          {name: '所有文件', extensions: ['*']}
+        ]
+      });
+      if (result.canceled || !result.filePaths?.[0]) return null;
+      file = result.filePaths[0];
+    }
+    const stat = await fs.stat(file);
+    if (!stat.isFile() || stat.size > 512 * 1024) throw new Error('文本文件不能超过 512 KB。');
+    const raw = await fs.readFile(file);
+    if (raw.includes(0)) throw new Error('所选文件包含二进制字节，请选择纯文本或代码文件。');
+    const content = raw.toString('utf8');
+    if (content.length > 200000) throw new Error('输入文本不能超过 200000 字。');
+    return {name: path.basename(file, path.extname(file)).slice(0, 100), fileName: path.basename(file), content};
+  });
+  handle('kanban:export-markdown', async ({name, content, targetPath} = {}) => {
+    if (typeof content !== 'string' || content.length > 500000) throw new Error('Markdown 文档内容无效。');
+    const defaultName = String(name || '文档').trim().replace(/[<>:"/\\|?*]/g, '-').slice(0, 100) || '文档';
+    let file = null;
+    if (process.env.STUDIO_TEST_USER_DATA && typeof targetPath === 'string' && path.isAbsolute(targetPath)) {
+      file = targetPath;
+    } else {
+      const result = await dialog.showSaveDialog(mainWindow, {
+        title: '导出 Markdown 文档',
+        defaultPath: defaultName.toLowerCase().endsWith('.md') ? defaultName : defaultName + '.md',
+        filters: [{name: 'Markdown 文档', extensions: ['md', 'markdown']}]
+      });
+      if (result.canceled || !result.filePath) return {exported: false};
+      file = /\.(md|markdown)$/i.test(result.filePath) ? result.filePath : result.filePath + '.md';
+    }
+    await atomicWrite(file, content, true);
+    return {exported: true, path: file};
   });
   handle('mindmap:load', () => mindmap.load());
   handle('mindmap:save', input => mindmap.save(input));
@@ -76,7 +133,8 @@ function installKanbanHandlers() {
     if (result.canceled) return null;
     const file = result.filePaths[0];
     if ((await fs.stat(file)).size > 8 * 1024 * 1024) throw new Error('思维导图文件超过 8 MB。');
-    return require('../renderer/mindmap-model.js').validate(JSON.parse(await fs.readFile(file,'utf8')));
+    const M = require('../renderer/mindmap-model.js');
+    return M.validate(M.migrateLegacy(JSON.parse(await fs.readFile(file,'utf8'))));
   });
   handle('kanban:window', async action => {
     if (action === 'minimize') mainWindow.minimize();
@@ -128,6 +186,7 @@ if (!hubMode && !process.env.STUDIO_TEST_USER_DATA && !app.requestSingleInstance
 else {
   library=new PageLibrary(app.getPath('userData'));
   mindmap = new (require('./mindmap-store.cjs').MindmapStore)(app.getPath('userData'), library);
+  aiProviders = new AiProviderStore(app.getPath('userData'), {safeStorage, testMode: Boolean(process.env.STUDIO_TEST_USER_DATA)});
   const activate = () => {
     if (quitting || !desktopReady) return;
     if (!mainWindow) createKanbanWindow().catch(error => dialog.showErrorBox('Kanban 启动失败', error.message));

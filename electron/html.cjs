@@ -85,4 +85,25 @@ function sanitizeFragment(html) {
   cleanDocument(document); document.querySelectorAll('style').forEach(node => node.remove());
   return document.body.innerHTML;
 }
-module.exports = { importHtml, sanitizeFragment };
+function sanitizeStyleText(css) {
+  return String(css || '')
+    .replace(/<\/style/gi, '')
+    .replace(/@import\s+(?:url\([^)]*\)|[^;]+);?/gi, '')
+    .replace(/expression\s*\([^)]*\)/gi, '')
+    .replace(/url\(\s*(['"]?)\s*(?:javascript|vbscript|data:(?!image\/))[^)]*\)/gi, 'url("")')
+    .trim();
+}
+function prepareHtmlOutput(rawHtml) {
+  const wrapped = /<html[\s>]/i.test(rawHtml) ? rawHtml : '<html><head></head><body>' + rawHtml + '</body></html>';
+  const { document } = parseHTML(wrapped);
+  const styles = [];
+  document.querySelectorAll('style').forEach(node => {
+    const cleaned = sanitizeStyleText(node.textContent);
+    if (cleaned) styles.push(cleaned);
+    node.remove();
+  });
+  cleanDocument(document);
+  const cssBlock = styles.length ? '<style>' + styles.join('\n') + '</style>' : '';
+  return cssBlock + document.body.innerHTML;
+}
+module.exports = { importHtml, sanitizeFragment, prepareHtmlOutput };

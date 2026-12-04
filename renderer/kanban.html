@@ -14,6 +14,7 @@
       <button data-menu="edit" aria-haspopup="menu" aria-expanded="false">操作</button>
       <button data-menu="properties" aria-haspopup="menu" aria-expanded="false">属性</button>
       <button data-menu="view" aria-haspopup="menu" aria-expanded="false">视图</button>
+      <button data-menu="ai" aria-haspopup="menu" aria-expanded="false">模型服务</button>
     </nav>
     <div class="window-title">Kanban</div>
     <div class="window-controls">
@@ -22,21 +23,186 @@
       <button data-window="close" aria-label="关闭"><svg viewBox="0 0 12 12"><path d="m2 2 8 8m0-8-8 8"/></svg></button>
     </div>
   </header>
-  <main id="map" tabindex="0" aria-label="思维导图画布；右键创建主题，空格拖动平移">
+
+  <main id="map" tabindex="0" aria-label="思维导图与 AI 节点画布；右键创建节点，空格拖动平移">
     <div id="board"><svg id="edges" aria-label="节点连线"></svg><div id="nodes"></div></div>
-    <div id="empty" aria-hidden="true"><span>从一个想法开始</span><small>右键创建主题</small></div>
+    <div id="empty" aria-hidden="true"><span>从一个想法开始</span><small>右键新建主题、输入节点或 AI 节点</small></div>
   </main>
+
   <div id="menu" role="menu" hidden></div>
   <div id="toast" role="status" hidden></div>
-  <dialog id="flow-dialog">
-    <form id="flow-form">
-      <h2 id="flow-title"></h2>
-      <pre id="flow-inputs" style="white-space:pre-wrap;max-height:10em;overflow:auto"></pre>
-      <label>名称<input id="flow-name" required maxlength="100"></label>
-      <label><span id="flow-caption"></span><textarea id="flow-text" rows="8"></textarea></label>
-      <div class="dialog-actions"><button type="button" id="flow-cancel">取消</button><button type="submit" class="primary">保存</button></div>
+
+  <dialog id="provider-dialog" class="wide-dialog">
+    <form id="provider-form">
+      <div class="dialog-header-row">
+        <h2>模型服务商设置</h2>
+        <button type="button" id="provider-delete" class="ghost-btn danger-btn">删除此服务商</button>
+      </div>
+      <label>选择或新增服务商
+        <select id="provider-select"></select>
+      </label>
+      <div class="field-grid">
+        <label>服务商名称
+          <input id="provider-name" maxlength="80" required placeholder="例如：OpenAI / Sub2API">
+        </label>
+        <label>接口协议
+          <select id="provider-protocol">
+            <option value="openai">OpenAI 兼容 (Chat Completions)</option>
+            <option value="anthropic">Anthropic (Messages API)</option>
+          </select>
+        </label>
+      </div>
+      <label>接口地址 (Base URL)
+        <input id="provider-base-url" required placeholder="https://api.openai.com/v1">
+      </label>
+      <label>API Key（本机加密存储，不会写入导图文件）
+        <div class="inline-row">
+          <input id="provider-api-key" type="password" autocomplete="off" placeholder="填写 API Key">
+          <button type="button" id="provider-clear-key" class="ghost-btn">清空密钥</button>
+        </div>
+      </label>
+      <div class="models-fetch-box">
+        <div class="inline-row between">
+          <span id="provider-models-status" class="muted-note">尚未拉取模型列表</span>
+          <button type="button" id="provider-fetch-models" class="ghost-btn">获取模型列表</button>
+        </div>
+        <div id="provider-models-preview" class="model-chips"></div>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" id="provider-cancel">关闭</button>
+        <button type="submit" class="primary">保存服务商</button>
+      </div>
     </form>
   </dialog>
+
+  <dialog id="ai-dialog" class="wide-dialog">
+    <form id="ai-form">
+      <div class="dialog-header-row">
+        <h2 id="ai-dialog-title">AI 节点配置</h2>
+        <button type="button" id="ai-manage-providers" class="ghost-btn">管理服务商…</button>
+      </div>
+      <p id="ai-connected-summary" class="muted-banner"></p>
+      <label>节点名称
+        <input id="ai-node-name" required maxlength="100" placeholder="例如：网页生成模型">
+      </label>
+      <div class="field-grid">
+        <label>模型提供商
+          <select id="ai-provider" required></select>
+        </label>
+        <label>已拉取模型快速选择
+          <div class="inline-row">
+            <select id="ai-model-select"><option value="">-- 手动填写或点击刷新 --</option></select>
+            <button type="button" id="ai-refresh-models" class="ghost-btn">刷新</button>
+          </div>
+        </label>
+      </div>
+      <label>选择的模型 ID
+        <input id="ai-model" maxlength="200" placeholder="选择上方列表或直接输入模型名，例如 gpt-4o / claude-sonnet-4-5">
+      </label>
+      <fieldset class="param-fieldset">
+        <legend>模型相关参数</legend>
+        <div class="field-grid">
+          <label>Temperature (0 – 2)
+            <input id="ai-temperature" type="number" min="0" max="2" step="any" placeholder="默认（由模型决定）">
+          </label>
+          <label>Top P (0 – 1)
+            <input id="ai-top-p" type="number" min="0.001" max="1" step="any" placeholder="默认（由模型决定）">
+          </label>
+          <label>最大输出 Tokens
+            <input id="ai-max-tokens" type="number" min="1" max="200000" step="1" placeholder="默认">
+          </label>
+          <label>推理强度 (Reasoning Effort)
+            <select id="ai-reasoning">
+              <option value="">默认</option>
+              <option value="low">low（轻量）</option>
+              <option value="medium">medium（均衡）</option>
+              <option value="high">high（深度）</option>
+            </select>
+          </label>
+          <label>请求超时 (秒)
+            <input id="ai-timeout" type="number" min="10" max="600" step="1" value="120" required>
+          </label>
+        </div>
+      </fieldset>
+      <div class="dialog-actions">
+        <button type="button" id="ai-cancel">取消</button>
+        <button type="submit" class="primary">保存模型配置</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="input-dialog" class="wide-dialog">
+    <form id="input-form">
+      <div class="dialog-header-row">
+        <h2 id="input-dialog-title">新建输入节点</h2>
+        <button type="button" id="input-import-file" class="ghost-btn">从文件导入文本…</button>
+      </div>
+      <div class="field-grid">
+        <label>输入角色
+          <select id="input-role">
+            <option value="task">任务说明</option>
+            <option value="prompt">提示词 (Prompt)</option>
+            <option value="text">文本内容 / 素材</option>
+          </select>
+        </label>
+        <label>节点名称
+          <input id="input-name" required maxlength="100" placeholder="例如：页面结构要求">
+        </label>
+      </div>
+      <label>
+        <span class="inline-row between">
+          <span id="input-caption">输入内容</span>
+          <small id="input-char-count" class="muted-note">0 字</small>
+        </span>
+        <textarea id="input-content" rows="9" maxlength="200000" placeholder="填写任务说明、系统提示词，或粘贴/导入需要交给 AI 处理的文本内容"></textarea>
+      </label>
+      <div class="dialog-actions">
+        <button type="button" id="input-cancel">取消</button>
+        <button type="submit" class="primary">保存输入</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="manual-html-dialog">
+    <form id="manual-html-form">
+      <h2>手动新建 HTML 输出</h2>
+      <label>页面名称
+        <input id="manual-html-name" required maxlength="100">
+      </label>
+      <label>HTML 正文（自动净化脚本并保存为 HTML 工程）
+        <textarea id="manual-html-text" rows="8" maxlength="1000000" placeholder="<h1>标题</h1><p>正文内容</p>"></textarea>
+      </label>
+      <div class="dialog-actions">
+        <button type="button" id="manual-html-cancel">取消</button>
+        <button type="submit" class="primary">保存 HTML 页面</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="markdown-dialog" class="markdown-modal">
+    <form id="markdown-form">
+      <div class="dialog-header-row">
+        <input id="md-name" class="md-title-input" required maxlength="100" aria-label="Markdown 文档标题">
+        <div class="segmented" role="tablist" aria-label="Markdown 视图模式">
+          <button type="button" data-md-mode="preview" class="active">预览</button>
+          <button type="button" data-md-mode="split">对照</button>
+          <button type="button" data-md-mode="edit">源码</button>
+        </div>
+      </div>
+      <div id="md-workspace" data-mode="preview">
+        <article id="md-preview" class="md-rendered" aria-label="Markdown 渲染预览"></article>
+        <textarea id="md-source" rows="16" maxlength="500000" aria-label="Markdown 源码" placeholder="# 标题&#10;&#10;在此编写 Markdown 内容…"></textarea>
+      </div>
+      <div class="dialog-actions between">
+        <button type="button" id="md-export" class="ghost-btn">导出 .md 文件…</button>
+        <div class="inline-row">
+          <button type="button" id="md-cancel">关闭</button>
+          <button type="submit" class="primary">保存文档</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="properties">
     <form id="properties-form">
       <h2>节点属性</h2>
@@ -46,7 +212,9 @@
       <div class="dialog-actions"><button type="button" id="properties-cancel">取消</button><button type="submit" class="primary">保存</button></div>
     </form>
   </dialog>
+
   <script src="mindmap-model.js"></script>
+  <script src="markdown-view.js"></script>
   <script src="selection.js"></script>
   <script src="kanban-app.js"></script>
 </body>

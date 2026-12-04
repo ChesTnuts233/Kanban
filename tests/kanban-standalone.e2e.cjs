@@ -1,15 +1,49 @@
 const { _electron: electron } = require('playwright');
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
+const http = require('node:http');
 const path = require('node:path');
 
 (async () => {
   const root = path.resolve(__dirname, '..');
   const userData = path.join(root, '.runtime-test', 'kanban-standalone-' + Date.now());
   await fs.mkdir(userData, { recursive: true });
+
+  // 启动本地离线 Mock 模型服务，验证模型列表拉取与点击触发真实生成（连线阶段 0 请求）
+  const apiCalls = [];
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', chunk => { raw += chunk; });
+    req.on('end', () => {
+      apiCalls.push({ method: req.method, url: req.url, headers: req.headers, body: raw ? JSON.parse(raw) : null });
+      res.setHeader('Content-Type', 'application/json');
+      if (req.method === 'GET' && req.url === '/v1/models') {
+        res.end(JSON.stringify({ data: [{ id: 'mock-gpt-4.1' }, { id: 'mock-o4-mini' }] }));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+        const body = JSON.parse(raw);
+        const sys = body.messages?.[0]?.content || '';
+        const isMd = /Markdown/i.test(sys);
+        const content = isMd
+          ? '# 产品规格说明\n\n- **核心架构**：输入与 AI 参数解耦\n- **安全性**：密钥本机独立存储\n\n| 格式 | 支持 |\n| --- | --- |\n| HTML | 是 |\n| Markdown | 是 |'
+          : '<!doctype html><html><head><style>.banner{color:#1d4ed8;padding:16px}</style></head><body><section class="banner"><h1>AI 生成发布页</h1><p>来自文本素材与提示词</p></section><script>evil()</script></body></html>';
+        res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content } }] }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: 'not found' }));
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const mockPort = server.address().port;
+  const mockBaseUrl = `http://127.0.0.1:${mockPort}/v1`;
+
   const env = { ...process.env, STUDIO_TEST_USER_DATA: userData };
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.STUDIO_TOOL_ROLE;
+  delete env.HUB_EXECUTABLE;
+
   let app;
   const errors = [];
   try {
@@ -24,32 +58,35 @@ const path = require('node:path');
     page.setDefaultTimeout(15000);
     page.on('pageerror', error => errors.push(error.message));
     await page.waitForSelector('body[data-ready="true"]', { timeout: 30000 });
-    assert.equal(await page.locator('#map button').count(), 0);
     assert.equal(await page.evaluate(() => typeof grapesjs), 'undefined');
 
     const mod = process.platform === 'darwin' ? 'Meta' : 'Control';
     const state = () => page.evaluate(() => window.kanban.state());
     const idle = () => page.evaluate(() => window.kanban.idle());
+    const card = id => page.locator('.topic[data-id="' + id + '"]');
+
     async function context(target, label) {
       await target.click({ button: 'right' });
       await page.getByRole('menuitem', { name: label, exact: true }).click();
       await idle();
     }
-    async function name(text) {
+    async function renameInline(text) {
       await page.locator('.rename').waitFor();
       await page.locator('.rename').fill(text);
       await page.locator('.rename').press('Enter');
       await idle();
     }
 
-    await context(page.locator('#map'), '新建主题');
-    await name('独立导图');
+    // 1. 普通思维导图主题与连线回归
+    await page.locator('#map').click({ button: 'right', position: { x: 80, y: 80 } });
+    await page.getByRole('menuitem', { name: '新建主题', exact: true }).click();
+    await idle();
+    await renameInline('独立导图');
     const rootId = (await state()).nodes[0].id;
-    const card = id => page.locator('.topic[data-id="' + id + '"]');
     await context(card(rootId), '新建子主题');
-    await name('分支一');
+    await renameInline('分支一');
     await context(card(rootId), '新建子主题');
-    await name('分支二');
+    await renameInline('分支二');
     const childId = (await state()).nodes.find(n => n.name === '分支一').id;
     const secondId = (await state()).nodes.find(n => n.name === '分支二').id;
     assert.equal((await state()).nodes.length, 3);
@@ -85,52 +122,145 @@ const path = require('node:path');
     assert.match(await page.locator('#toast').textContent(), /独立思维导图模式/);
     console.log('PASS 独立模式点击打开 HTML 编辑器给出清晰提示且不崩溃');
 
-    async function fillFlow(flowName, value) {
-      await page.locator('#flow-name').fill(flowName);
-      await page.locator('#flow-text').fill(value);
-      await page.locator('#flow-form button.primary').click();
-      await page.locator('#flow-dialog').waitFor({ state: 'hidden' });
+    // 2. 全局模型服务商配置 + 自动拉取模型列表
+    await page.locator('button[data-menu="ai"]').click();
+    await page.getByRole('menuitem', { name: '模型服务商设置…', exact: true }).click();
+    await page.locator('#provider-dialog[open]').waitFor();
+    await page.locator('#provider-base-url').fill(mockBaseUrl);
+    await page.locator('#provider-api-key').fill('sk-e2e-secret-999');
+    await page.locator('#provider-fetch-models').click();
+    await idle();
+    await page.locator('#provider-models-preview .model-chip').first().waitFor();
+    assert.match(await page.locator('#provider-models-preview').innerText(), /mock-gpt-4\.1/);
+    await page.locator('#provider-form button.primary').click();
+    await page.locator('#provider-dialog').waitFor({ state: 'hidden' });
+    await idle();
+    assert.equal(apiCalls.filter(c => c.url === '/v1/models').length, 1);
+    console.log('PASS 全局模型服务商保存密钥并拉取模型列表成功');
+
+    // 3. 新建三类输入节点（任务说明、提示词、导入本地文本内容）
+    async function createInputNode(menuLabel, nameText, contentText) {
+      await page.locator('#map').click({ button: 'right', position: { x: 24, y: 120 } });
+      await page.getByRole('menuitem', { name: menuLabel, exact: true }).click();
+      await page.locator('#input-dialog[open]').waitFor();
+      await page.locator('#input-name').fill(nameText);
+      await page.locator('#input-content').fill(contentText);
+      await page.locator('#input-form button.primary').click();
+      await page.locator('#input-dialog').waitFor({ state: 'hidden' });
+      await idle();
+      return (await state()).nodes.find(n => n.name === nameText);
+    }
+
+    const sampleTxtPath = path.join(userData, 'spec-input.md');
+    await fs.writeFile(sampleTxtPath, '产品代号：Kanban Flow\n目标平台：macOS 与 Windows', 'utf8');
+    const importedData = await page.evaluate(p => window.studio.importText({ filePath: p }), sampleTxtPath);
+    assert.equal(importedData.ok, true);
+    assert.match(importedData.data.content, /Kanban Flow/);
+
+    const taskNode = await createInputNode('新建输入节点（任务说明）…', '发布页任务', '根据资料生成产品发布页与规格文档');
+    const promptNode = await createInputNode('新建输入节点（提示词）…', '排版提示词', '保持结构清晰、语义化标签');
+    const textNode = await createInputNode('新建输入节点（文本内容）…', '产品原始资料', importedData.data.content);
+
+    // 4. 新建 AI 节点：验证内部仅有提供商、模型与模型参数（无任务说明/提示词输入框）
+    await page.locator('#map').click({ button: 'right', position: { x: 24, y: 240 } });
+    await page.getByRole('menuitem', { name: '新建 AI 节点…', exact: true }).click();
+    await page.locator('#ai-dialog[open]').waitFor();
+    assert.equal(await page.locator('#ai-dialog textarea').count(), 0);
+    await page.locator('#ai-node-name').fill('主力生成节点');
+    await page.locator('#ai-provider').selectOption('openai');
+    await page.locator('#ai-model-select').selectOption('mock-gpt-4.1');
+    assert.equal(await page.locator('#ai-model').inputValue(), 'mock-gpt-4.1');
+    await page.locator('#ai-temperature').fill('0.35');
+    await page.locator('#ai-top-p').fill('0.9');
+    await page.locator('#ai-max-tokens').fill('2048');
+    await page.locator('#ai-reasoning').selectOption('medium');
+    await page.locator('#ai-form button.primary').click();
+    await page.locator('#ai-dialog').waitFor({ state: 'hidden' });
+    await idle();
+
+    const aiNode = (await state()).nodes.find(n => n.name === '主力生成节点');
+    assert.equal(aiNode.content, undefined);
+    assert.deepEqual(aiNode.aiConfig, {
+      providerId: 'openai',
+      model: 'mock-gpt-4.1',
+      temperature: 0.35,
+      topP: 0.9,
+      maxTokens: 2048,
+      reasoningEffort: 'medium',
+      timeoutSeconds: 120
+    });
+
+    // 连入三个输入节点：连线本身绝不自动触发模型请求
+    for (const inputItem of [taskNode, promptNode, textNode]) {
+      await context(card(inputItem.id), '连接到…');
+      await card(aiNode.id).click();
       await idle();
     }
-    async function newFlow(label, flowName, value) {
-      await page.locator('#map').click({ button: 'right', position: { x: 8, y: 90 } });
-      await page.getByRole('menuitem', { name: label, exact: true }).click();
-      await fillFlow(flowName, value);
-      return (await state()).nodes.find(n => n.name === flowName);
-    }
+    assert.equal(apiCalls.filter(c => c.url === '/v1/chat/completions').length, 0);
+    console.log('PASS 输入节点（任务说明/提示词/文本）连入纯参数 AI 节点且不自动触发请求');
 
-    const asset = await newFlow('新建素材节点', '需求', '验收用资料');
-    const ai = await newFlow('新建 AI 节点', '说明生成', '整理资料');
-    await context(card(asset.id), '连接到…');
-    await card(ai.id).click();
+    // 5. 点击「运行生成 HTML 页面」：真实调用模型接口并生成净化后的 HTML 工程节点
+    await context(card(aiNode.id), '运行生成 HTML 页面');
+    await page.waitForFunction(() => window.kanban.state().nodes.some(n => n.kind === 'html'));
     await idle();
-    await context(card(ai.id), '编辑任务说明');
-    assert.match(await page.locator('#flow-inputs').innerText(), /验收用资料/);
-    await page.locator('#flow-cancel').click();
+    const chatCallsAfterHtml = apiCalls.filter(c => c.url === '/v1/chat/completions');
+    assert.equal(chatCallsAfterHtml.length, 1);
+    assert.equal(chatCallsAfterHtml[0].headers.authorization, 'Bearer sk-e2e-secret-999');
+    assert.equal(chatCallsAfterHtml[0].body.model, 'mock-gpt-4.1');
+    assert.equal(chatCallsAfterHtml[0].body.temperature, 0.35);
+    assert.equal(chatCallsAfterHtml[0].body.max_tokens, 2048);
+    assert.equal(chatCallsAfterHtml[0].body.reasoning_effort, 'medium');
+    assert.match(chatCallsAfterHtml[0].body.messages[0].content, /保持结构清晰/);
+    assert.match(chatCallsAfterHtml[0].body.messages[1].content, /根据资料生成产品发布页/);
+    assert.match(chatCallsAfterHtml[0].body.messages[1].content, /Kanban Flow/);
 
-    await context(card(ai.id), '新建 HTML 输出…');
-    await fillFlow('说明页面', '<h1>验收页面</h1><script>bad()</script>');
-    const out = (await state()).nodes.find(n => n.name === '说明页面');
-    const project = await page.evaluate(id => window.studio.libraryProject(id), out.pageId);
-    assert.ok(project.ok);
-    assert.match(JSON.stringify(project.data.data), /验收页面/);
-    assert.doesNotMatch(JSON.stringify(project.data.data), /bad\(\)/);
-    await context(card(out.id), '编辑 HTML 页面');
+    const htmlOut = (await state()).nodes.find(n => n.kind === 'html');
+    const htmlProject = await page.evaluate(id => window.studio.libraryProject(id), htmlOut.pageId);
+    assert.equal(htmlProject.ok, true);
+    assert.match(JSON.stringify(htmlProject.data.data), /AI 生成发布页/);
+    assert.match(JSON.stringify(htmlProject.data.data), /\.banner\{color:#1d4ed8/);
+    assert.doesNotMatch(JSON.stringify(htmlProject.data.data), /evil\(\)/);
+    await context(card(htmlOut.id), '编辑 HTML 页面');
     await page.locator('#toast.error').filter({ hasText: 'HUB' }).waitFor();
-    assert.equal((await state()).nodes.length, 6);
-    console.log('PASS 素材输入、AI 节点和静态 HTML 页面持久化，未配置 HUB 时保留输出');
 
+    // 6. 点击「运行生成 Markdown 文档」：生成 Markdown 输出节点、内置渲染预览与导出 .md
+    await context(card(aiNode.id), '运行生成 Markdown 文档');
+    await page.waitForFunction(() => window.kanban.state().nodes.some(n => n.kind === 'markdown'));
+    await idle();
+    const mdOut = (await state()).nodes.find(n => n.kind === 'markdown');
+    assert.match(mdOut.content, /# 产品规格说明/);
+
+    await card(mdOut.id).dblclick();
+    await page.locator('#markdown-dialog[open]').waitFor();
+    assert.match(await page.locator('#md-preview').innerHTML(), /<h1>产品规格说明<\/h1>/);
+    assert.match(await page.locator('#md-preview').innerHTML(), /<table>/);
+    await page.locator('#md-cancel').click();
+    await page.locator('#markdown-dialog').waitFor({ state: 'hidden' });
+
+    const exportedMdPath = path.join(userData, 'exported-spec.md');
+    const exportRes = await page.evaluate(
+      ({ name, content, targetPath }) => window.studio.exportMarkdown({ name, content, targetPath }),
+      { name: mdOut.name, content: mdOut.content, targetPath: exportedMdPath }
+    );
+    assert.equal(exportRes.ok && exportRes.data.exported, true);
+    assert.match(await fs.readFile(exportedMdPath, 'utf8'), /# 产品规格说明/);
+    console.log('PASS AI 节点真实生成 HTML 与 Markdown 文档、渲染预览及 .md 导出均通过');
+
+    // 7. 持久化与密钥不落导图文件校验
     const saved = await state();
     await page.reload();
     await page.locator('body[data-ready="true"]').waitFor();
     assert.deepEqual((await state()).nodes, saved.nodes);
     assert.deepEqual((await state()).edges, saved.edges);
-    const disk = JSON.parse(await fs.readFile(path.join(userData, 'mindmap.json'), 'utf8'));
-    assert.equal(disk.nodes.length, 6);
+    const rawMindmap = await fs.readFile(path.join(userData, 'mindmap.json'), 'utf8');
+    assert.doesNotMatch(rawMindmap, /sk-e2e-secret-999/);
+    const disk = JSON.parse(rawMindmap);
+    assert.equal(disk.nodes.length, 9);
     assert.deepEqual(errors, []);
-    console.log('PASS 独立模式持久化 mindmap.json 校验通过');
+    console.log('PASS 独立模式持久化 mindmap.json 与密钥隔离校验通过');
   } finally {
     await app?.close().catch(() => {});
+    await new Promise(resolve => server.close(resolve));
   }
 })().catch(error => {
   console.error(error);

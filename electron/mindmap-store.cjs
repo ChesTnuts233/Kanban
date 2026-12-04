@@ -15,7 +15,7 @@ class MindmapStore {
     try {
       const value = JSON.parse(await fs.readFile(this.file, 'utf8'));
       if (!Number.isInteger(value.revision) || value.revision < 0) throw new Error('版本无效');
-      return { ...Model.validate(value), revision: value.revision };
+      return { ...Model.validate(Model.migrateLegacy(value)), revision: value.revision };
     } catch (error) {
       if (error.code === 'ENOENT') return { ...Model.empty(), revision: 0 };
       throw new Error('思维导图文件无法读取，原文件已保留：' + error.message);
