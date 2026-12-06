@@ -59,7 +59,8 @@ function createFiles({root,only},report=()=>{}) {
     const handle=await fs.open(file,constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0));
     try {
       const stat=await handle.stat(), current=await fs.stat(file);
-      if(!stat.isFile() || stat.nlink!==1 || stat.size>524288 || current.ino!==stat.ino || current.dev!==stat.dev || await fs.realpath(file)!==file) throw new Error('文件不可读或过大。');
+      const devMismatch=current.dev!==0 && stat.dev!==0 && current.dev!==stat.dev;
+      if(!stat.isFile() || stat.nlink!==1 || stat.size>524288 || current.ino!==stat.ino || devMismatch || await fs.realpath(file)!==file) throw new Error('文件不可读或过大。');
       const buf=Buffer.alloc(stat.size); const {bytesRead}=await handle.read(buf,0,buf.length,0);
       if(buf.includes(0)) throw new Error('跳过二进制文件。');
       return buf.toString('utf8',0,bytesRead).split(/\r?\n/);

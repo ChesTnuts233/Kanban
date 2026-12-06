@@ -23,7 +23,15 @@ test('授权绑定实际工程和服务地址，拒绝链接和越界读取',asy
   await assert.rejects(auth(input,{...provider,baseUrl:'https://other.test'},()=>false),/取消/);
   const single=await auth(prompt('./sample.md'),provider,()=>false);
   await fs.writeFile(path.join(root,'other.md'),'other'); await fs.writeFile(path.join(root,'.env'),'secret');
-  await fs.symlink(path.join(root,'other.md'),path.join(root,'link.md'));
+  try {
+    await fs.symlink(path.join(root,'other.md'),path.join(root,'link.md'));
+  } catch (err) {
+    if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
+      await fs.link(path.join(root,'other.md'),path.join(root,'link.md'));
+    } else {
+      throw err;
+    }
+  }
   const files=createFiles(scope);
   for(const denied of ['../sample.md','.env','link.md']) await assert.rejects(files.execute('read_file',{path:denied}));
   await assert.rejects(createFiles(single).execute('read_file',{path:'other.md'}));
