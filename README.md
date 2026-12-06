@@ -60,3 +60,14 @@ npm start                 # 独立桌面模式普通启动
 npm run build:win         # 构建 Windows 安装包 Kanban-Setup-<ver>-x64.exe
 npm run build:mac:arm64   # 构建 macOS Apple Silicon 安装包 Kanban-<ver>-arm64.dmg
 ```
+
+## 发布 GitHub Release
+
+推送与 `package.json` 版本一致的 `v*` 标签会触发 `.github/workflows/release.yml`。工作流在 Windows 和 macOS 上运行测试，构建 Windows x64 安装包以及 macOS Apple Silicon / Intel 的 DMG、ZIP，随后创建 GitHub Release，并上传安装包与 `SHA256SUMS.txt`。
+
+```sh
+git tag v1.5.1
+git push origin v1.5.1
+```
+
+标签必须严格等于 `v<package.json version>`；不匹配时发布会在构建前停止。未配置代码签名时仍可生成安装包，但 Windows 与 macOS 会显示未签名应用的安全提示。
