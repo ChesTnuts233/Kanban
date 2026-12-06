@@ -522,7 +522,8 @@
         if (e.target.closest('.port,.fold') || busy) return;
         e.preventDefault();
         choose(n.id);
-        openWorkbench(n.id);
+        if (n.pageId) openHtml(n.id);
+        else openWorkbench(n.id);
       };
       nodeLayer.append(card);
     }
@@ -1370,9 +1371,18 @@
     run(async () => {
       const original = node(id);
       if (!original) return;
-      const result = await call(window.studio.openEditor(original.pageId ? { action: 'open', nodeId: original.pageId } : { action: 'new', name: original.name }));
+      const hasPage = Boolean(original.pageId);
+      const result = await call(window.studio.openEditor(
+        hasPage
+          ? { action: 'open', nodeId: original.pageId, fallbackBrowser: true }
+          : { action: 'new', name: original.name }
+      ));
       if (result.status !== 'ready') return;
-      if (!original.pageId) {
+      if (result.mode === 'browser') {
+        toast(t('toast.openedInBrowser', { name: original.name }));
+        return;
+      }
+      if (!hasPage) {
         const pages = await call(window.studio.libraryList());
         const page = pages.find(p => p.path === result.path);
         if (page) { const before = snapshot(); node(id).pageId = page.id; await persist(before); }
@@ -1437,7 +1447,7 @@
       [t('menu.openWorkbench'), () => openWorkbench(n.id), 'Enter', has],
       [t('menu.rename'), () => rename(n.id), 'F2', has],
       [t('menu.toggleFold'), () => change(() => n.collapsed = !n.collapsed), null, has], null,
-      [t('menu.editHtml'), () => openHtml(n.id), null, has && Boolean(n.pageId)],
+      [t('menu.editHtml'), () => openHtml(n.id), t('menu.dblclick'), has && Boolean(n.pageId)],
       [t('menu.exportMd'), () => exportMarkdownNode(n.id), null, has && Boolean(n?.ai?.markdown)]
     ];
     if (kind === 'view') return [[t('menu.fit'), fit, 'Ctrl 0'], [t('menu.actualSize'), () => setZoom(1), 'Ctrl 1'], [t('menu.zoomIn'), () => setZoom(zoom * 1.2), 'Ctrl +'], [t('menu.zoomOut'), () => setZoom(zoom / 1.2), 'Ctrl −'], null, [t('menu.expandAll'), () => change(map => map.nodes.forEach(n => n.collapsed = false))], [t('menu.reload'), () => run(sync)], null, [t('menu.guide'), () => toast(t('toast.guide'))]];
@@ -1458,13 +1468,14 @@
       const hasInputs = M.hasInputContent(n.ai?.inputs);
       const isWorking = workingAi.has(n.id);
       return [
-        [t('menu.openWorkbench'), () => openWorkbench(n.id), t('menu.dblclick')],
+        ...(n.pageId ? [[t('menu.editHtml'), () => openHtml(n.id), t('menu.dblclick')]] : []),
+        [t('menu.openWorkbench'), () => openWorkbench(n.id), n.pageId ? 'Enter' : t('menu.dblclick')],
         ...(isWorking
           ? [[t('menu.aiWorking'), () => {}, null, false]]
           : hasInputs
             ? [[t('menu.runAi'), () => runNodeAi(n.id)]]
             : []),
-        ...(n.pageId ? [[t('menu.editHtml'), () => openHtml(n.id)]] : [[t('menu.openHtmlEditor'), () => openHtml(n.id)]]),
+        ...(!n.pageId ? [[t('menu.openHtmlEditor'), () => openHtml(n.id)]] : []),
         ...(n.ai?.markdown?.trim() ? [[t('menu.exportMd'), () => exportMarkdownNode(n.id)]] : []),
         null,
         [t('menu.newSubtopic'), () => create(n.id, { x: n.x + (nodeMeta(n).side === 'left' ? -286 : 286), y: n.y })],

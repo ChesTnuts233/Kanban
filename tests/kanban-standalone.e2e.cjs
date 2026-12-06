@@ -410,6 +410,55 @@ const path = require('node:path');
     const updatedHtmlProject = await page.evaluate(id => window.studio.libraryProject(id), archAfterHtml.pageId);
     assert.match(JSON.stringify(updatedHtmlProject.data.data), /AI 更新发布页/);
 
+    // 双击已生成 HTML 的节点：优先通过 HUB 打开 HTML Editor，未连接 HUB 时自动用默认浏览器打开节点生成的 HTML 内容
+    await app.evaluate(({ shell }) => {
+      globalThis.__openedExternalUrls = [];
+      shell.openExternal = async url => { globalThis.__openedExternalUrls.push(url); };
+    });
+    await card(archId).dblclick();
+    await idle();
+    assert.equal(await page.locator('#workbench-dialog[open]').count(), 0);
+    assert.equal(await page.locator('#toast.error').count(), 0);
+    assert.match(await page.locator('#toast').textContent(), /默认浏览器.*系统结构/);
+    const browserUrls = await app.evaluate(() => globalThis.__openedExternalUrls);
+    assert.equal(browserUrls.length, 1);
+    const previewRes = await fetch(browserUrls[0]);
+    assert.equal(previewRes.status, 200);
+    const previewHtml = await previewRes.text();
+    assert.match(previewHtml, /<title>系统结构<\/title>/);
+    assert.match(previewHtml, /\.banner\{color:#1d4ed8;padding:16px\}/);
+    assert.match(previewHtml, /<h1>AI 更新发布页<\/h1>/);
+    assert.doesNotMatch(previewHtml, /evil\(\)/);
+
+    // 模拟本机 HUB 可用时：双击同一节点优先经 HUB 中转到 HTML Editor，不再回退浏览器
+    const outputEditorModPath = path.join(root, 'electron/output-editor.cjs');
+    await app.evaluate((_electron, modPath) => {
+      const bridge = process.mainModule.require(modPath);
+      globalThis.__origCli = bridge.cli;
+      globalThis.__hubInvocations = [];
+      bridge.cli = async () => async (cap, input) => {
+        globalThis.__hubInvocations.push([cap, input]);
+        if (cap === 'dev.kanban.app.library') return { id: 'hub-reg-arch', path: input.args[0] };
+        if (cap === 'dev.kanban.editor.open') return { status: 'ready', path: globalThis.__hubInvocations[0][1].args[0] };
+        throw new Error('unexpected capability: ' + cap);
+      };
+    }, outputEditorModPath);
+    try {
+      await card(archId).dblclick();
+      await idle();
+      const hubInvocations = await app.evaluate(() => globalThis.__hubInvocations);
+      assert.equal(hubInvocations.length, 2);
+      assert.equal(hubInvocations[0][0], 'dev.kanban.app.library');
+      assert.equal(hubInvocations[1][0], 'dev.kanban.editor.open');
+      assert.equal((await app.evaluate(() => globalThis.__openedExternalUrls)).length, 1);
+    } finally {
+      await app.evaluate((_electron, modPath) => {
+        const bridge = process.mainModule.require(modPath);
+        if (bridge && globalThis.__origCli) bridge.cli = globalThis.__origCli;
+      }, outputEditorModPath);
+    }
+    console.log('PASS 双击已生成 HTML 的节点默认经 HUB 打开 HTML Editor，无 HUB 时回退默认浏览器渲染完整 HTML');
+
     // 6. 双击「模型工作时改名规格」节点，在工作台内直接运行生成 Markdown 文档与节点简介并预览导出
     await card(specId).dblclick();
     await page.locator('#workbench-dialog[open]').waitFor();
@@ -527,11 +576,14 @@ const path = require('node:path');
     assert.equal(await page.evaluate(() => document.documentElement.lang), 'en');
     assert.equal(await page.locator('[data-menu="file"]').textContent(), 'File');
     assert.equal(await page.locator('[data-menu="ai"]').textContent(), 'AI Services');
-    await card(archId).dblclick();
+    await card(specId).dblclick();
     await page.locator('#workbench-dialog[open]').waitFor();
     assert.equal(await page.locator('#wb-save').textContent(), 'Save Node');
     await page.locator('#wb-cancel').click();
     await page.locator('#workbench-dialog').waitFor({ state: 'hidden' });
+    await card(archId).dblclick();
+    await idle();
+    assert.match(await page.locator('#toast').textContent(), /default browser/);
 
     await page.reload();
     await page.locator('body[data-ready="true"]').waitFor();

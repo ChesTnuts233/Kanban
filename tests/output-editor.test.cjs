@@ -1,7 +1,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const { openPage } = require('../electron/output-editor.cjs');
+const { openPage, openNodeHtml } = require('../electron/output-editor.cjs');
+const { projectToHtml, BrowserPreview } = require('../electron/browser-preview.cjs');
 const M = require('../renderer/mindmap-model.js');
 
 test('独立画布将原工程登记到 HUB，然后用 HUB 返回的 ID 打开同一文件', async () => {
@@ -20,6 +21,131 @@ test('独立画布将原工程登记到 HUB，然后用 HUB 返回的 ID 打开�
     openPage(page, async name => name.endsWith('.library') ? { id: 'registered' } : { status: 'ready', path: path.resolve('other.json') }),
     /不是所选页面/
   );
+});
+
+test('节点打开 HTML 默认经 HUB 中转到 HTML Editor，HUB 不可用时自动回退默认浏览器', async () => {
+  const page = { id: 'p-1', path: path.resolve('demo.studio.json'), name: '演示页' };
+
+  // 1. HUB 模式在线：优先调用 dev.kanban.editor.open，不触发浏览器回退
+  let browserOpened = 0;
+  const hubCalls = [];
+  const viaHub = await openNodeHtml(page, {
+    hubMode: true,
+    connected: true,
+    invokeHub: async payload => { hubCalls.push(payload); return { status: 'ready', path: page.path }; },
+    openBrowser: async () => { browserOpened++; return { url: 'http://127.0.0.1:1/x' }; }
+  });
+  assert.equal(viaHub.mode, 'editor');
+  assert.deepEqual(hubCalls, [{ action: 'open', nodeId: 'p-1' }]);
+  assert.equal(browserOpened, 0);
+
+  // 2. HUB 模式离线或调用失败：回退到默认浏览器
+  const hubOfflineFallback = await openNodeHtml(page, {
+    hubMode: true,
+    connected: false,
+    openBrowser: async target => { browserOpened++; return { url: 'http://127.0.0.1:1/' + target.id }; }
+  });
+  assert.equal(hubOfflineFallback.mode, 'browser');
+  assert.equal(hubOfflineFallback.url, 'http://127.0.0.1:1/p-1');
+  assert.equal(browserOpened, 1);
+
+  // 3. 独立模式但本机 HUB CLI 可用：经 HUB CLI 注册并打开 HTML Editor
+  const cliCalls = [];
+  const viaCli = await openNodeHtml(page, {
+    hubMode: false,
+    cliFactory: async () => async (cap, input) => {
+      cliCalls.push([cap, input]);
+      return cap.endsWith('.library') ? { id: 'hub-node-9' } : { status: 'ready', path: page.path };
+    },
+    openBrowser: async () => { browserOpened++; return { url: 'http://127.0.0.1:1/x' }; }
+  });
+  assert.equal(viaCli.mode, 'editor');
+  assert.equal(cliCalls.length, 2);
+  assert.equal(browserOpened, 1);
+
+  // 4. 独立模式无 HUB（或 HUB 调用失败）：自动回退默认浏览器打开
+  const standaloneFallback = await openNodeHtml(page, {
+    hubMode: false,
+    cliFactory: async () => { throw new Error('连接 HUB 后即可在 HTML Editor 中继续编辑'); },
+    openBrowser: async target => { browserOpened++; return { url: 'http://127.0.0.1:9999/' + target.id }; }
+  });
+  assert.equal(standaloneFallback.mode, 'browser');
+  assert.equal(standaloneFallback.url, 'http://127.0.0.1:9999/p-1');
+  assert.equal(browserOpened, 2);
+
+  // 5. 用户主动取消或路径校验异常时不误弹浏览器
+  await assert.rejects(
+    openNodeHtml(page, {
+      hubMode: true,
+      connected: true,
+      invokeHub: async () => { throw new Error('打开操作已取消'); },
+      openBrowser: async () => { browserOpened++; return { url: 'http://127.0.0.1:1/x' }; }
+    }),
+    /已取消/
+  );
+  assert.equal(browserOpened, 2);
+});
+
+test('浏览器回退渲染完整保留节点生成的样式与结构，并通过本地只读服务安全提供页面', async t => {
+  const kanbanGenerated = {
+    format: 'html-studio-v2',
+    name: '架构看板',
+    data: {
+      pages: [{
+        component: {
+          tagName: 'body',
+          components: '<style>.hero{color:#1d4ed8;padding:20px}</style><main class="hero"><h1>核心模块</h1></main><script>evil()</script>'
+        }
+      }]
+    },
+    js: ''
+  };
+  const html = projectToHtml(kanbanGenerated);
+  assert.match(html, /<title>架构看板<\/title>/);
+  assert.match(html, /\.hero\{color:#1d4ed8;padding:20px\}/);
+  assert.match(html, /<main class="hero"><h1>核心模块<\/h1><\/main>/);
+  assert.doesNotMatch(html, /evil\(\)/);
+
+  const editorSaved = {
+    format: 'html-studio-v2',
+    name: '可视化编辑页',
+    data: {
+      pages: [{
+        frames: [{
+          component: {
+            type: 'wrapper',
+            attributes: { 'data-theme': 'blueprint' },
+            components: [
+              { tagName: 'section', classes: ['card'], attributes: { id: 'sec-1' }, components: [{ type: 'textnode', content: 'A & B' }] }
+            ]
+          }
+        }]
+      }],
+      styles: [{ selectors: ['card'], style: { background: '#f8fafc', padding: '16px' } }]
+    },
+    js: ''
+  };
+  const editorHtml = projectToHtml(editorSaved);
+  assert.match(editorHtml, /data-theme="blueprint"/);
+  assert.match(editorHtml, /\.card\{background:#f8fafc;padding:16px\}/);
+  assert.match(editorHtml, /<section id="sec-1" class="card">A &amp; B<\/section>/);
+
+  const preview = new BrowserPreview(async id => {
+    if (id !== 'page-ok') throw new Error('missing');
+    return html;
+  });
+  t.after(() => preview.stop());
+  const url = await preview.urlFor('page-ok');
+  const okRes = await fetch(url);
+  assert.equal(okRes.status, 200);
+  assert.match(okRes.headers.get('content-type') || '', /text\/html/);
+  assert.match(okRes.headers.get('content-security-policy') || '', /default-src 'none'/);
+  assert.match(await okRes.text(), /核心模块/);
+
+  const postRes = await fetch(url, { method: 'POST' });
+  assert.equal(postRes.status, 405);
+  const badTokenRes = await fetch(new URL('/wrong-token/page-ok', url));
+  assert.equal(badTokenRes.status, 404);
 });
 
 test('统一思维导图节点内嵌三段式 AI 结构、任意分支连线与旧版散落节点自动合并迁移', () => {

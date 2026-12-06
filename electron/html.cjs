@@ -106,4 +106,4 @@ function prepareHtmlOutput(rawHtml) {
   const cssBlock = styles.length ? '<style>' + styles.join('\n') + '</style>' : '';
   return cssBlock + document.body.innerHTML;
 }
-module.exports = { importHtml, sanitizeFragment, prepareHtmlOutput };
+module.exports = { importHtml, sanitizeFragment, sanitizeStyleText, prepareHtmlOutput };

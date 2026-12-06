@@ -1,4 +1,4 @@
-const {app,BrowserWindow,ipcMain,dialog,Menu,safeStorage} = require('electron');
+const {app,BrowserWindow,ipcMain,dialog,Menu,safeStorage,shell} = require('electron');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -18,7 +18,7 @@ else if (process.env.STUDIO_TEST_USER_DATA) app.setPath('userData',path.resolve(
 else if (debugMode && process.env.STUDIO_DEBUG_USER_DATA) app.setPath('userData',path.resolve(process.env.STUDIO_DEBUG_USER_DATA));
 const indexPath=path.join(__dirname,'../renderer/kanban.html');
 const appIconPath=path.join(__dirname,'../assets/'+(app.isPackaged?'icon':'icon-debug')+(process.platform==='win32'?'.ico':'.png'));
-let library, mindmap, aiProviders, mainWindow, previewSessionReady=false, quitting=false, desktopReady=false;
+let library, mindmap, aiProviders, browserPreview, mainWindow, previewSessionReady=false, quitting=false, desktopReady=false;
 let currentLocale = I18n.DEFAULT_LOCALE, settingsQueue = Promise.resolve();
 const uiSettingsFile = () => path.join(app.getPath('userData'), 'ui-settings.json');
 const tr = (key, params) => I18n.translate(currentLocale, key, params);
@@ -224,12 +224,32 @@ function installKanbanHandlers() {
   handle('kanban:render',renderItems);
   handle('kanban:snapshot',async id=>{const node=await library.find(id);return (await renderItems([{id,project:(await readProject(node.path)).project}]))[0].page;});
   handle('kanban:open-editor',async input=>{
-    if(!hubMode && input?.action==='open'){
-      const bridge=require('./output-editor.cjs');
-      return bridge.openPage(await library.find(input.nodeId),await bridge.cli());
+    if(input?.action==='open'){
+      const pageNode=await library.find(input.nodeId);
+      if(input.fallbackBrowser){
+        await readProject(pageNode.path);
+        const bridge=require('./output-editor.cjs');
+        return bridge.openNodeHtml(pageNode,{
+          hubMode,
+          connected:Boolean(process.connected),
+          invokeHub:async payload=>{
+            const result=await channel.call('invoke',{capability:'dev.kanban.editor.open',input:payload});
+            refresh();
+            return result;
+          },
+          openBrowser:async target=>{
+            const url=await browserPreview.urlFor(target.id);
+            await shell.openExternal(url);
+            return {url};
+          }
+        });
+      }
+      if(!hubMode){
+        const bridge=require('./output-editor.cjs');
+        return bridge.openPage(pageNode,await bridge.cli());
+      }
     }
     if(!hubMode||!process.connected)throw new Error('当前为独立思维导图模式，连接 HUB 后即可打开 HTML 编辑器。');
-    if(input.action==='open')await library.find(input.nodeId);
     const result=await channel.call('invoke',{capability:'dev.kanban.editor.open',input});refresh();return result;
   });
   // 下列归档与目录接口由 Kanban 独占；它只保存页面数据，不解释 GrapesJS 模型。
@@ -261,6 +281,13 @@ else {
   library=new PageLibrary(app.getPath('userData'));
   mindmap = new (require('./mindmap-store.cjs').MindmapStore)(app.getPath('userData'), library);
   aiProviders = new AiProviderStore(app.getPath('userData'), {safeStorage, testMode: Boolean(process.env.STUDIO_TEST_USER_DATA)});
+  const {BrowserPreview,projectToHtml}=require('./browser-preview.cjs');
+  browserPreview=new BrowserPreview(async pageId=>{
+    const pageNode=await library.find(pageId);
+    const {project}=await readProject(pageNode.path);
+    return projectToHtml(project,pageNode.name);
+  });
+  app.on('will-quit',()=>{browserPreview?.stop().catch(()=>{});});
   const activate = () => {
     if (quitting || !desktopReady) return;
     if (!mainWindow) createKanbanWindow().catch(error => dialog.showErrorBox(tr('dlg.startupFailed'), error.message));

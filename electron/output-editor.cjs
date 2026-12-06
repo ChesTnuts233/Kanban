@@ -85,4 +85,43 @@ async function openPage(page, invoke) {
   return result;
 }
 
-module.exports = { configPath, cli, openPage };
+async function openNodeHtml(page, {
+  hubMode = false,
+  connected = false,
+  invokeHub,
+  cliFactory = () => module.exports.cli(),
+  openPageFn = openPage,
+  openBrowser
+} = {}) {
+  let hubError = null;
+  if (hubMode) {
+    if (connected && typeof invokeHub === 'function') {
+      try {
+        const result = await invokeHub({ action: 'open', nodeId: page.id });
+        return { ...result, mode: 'editor' };
+      } catch (error) {
+        if (/已取消/.test(error?.message || '')) throw error;
+        hubError = error;
+      }
+    } else {
+      hubError = new Error('当前未连接 HUB。');
+    }
+  } else {
+    try {
+      const invoke = await cliFactory();
+      const result = await openPageFn(page, invoke);
+      return { ...result, mode: 'editor' };
+    } catch (error) {
+      if (/已取消|不是所选页面/.test(error?.message || '')) throw error;
+      hubError = error;
+    }
+  }
+
+  if (typeof openBrowser !== 'function') {
+    throw hubError || new Error('无法打开 HTML 页面。');
+  }
+  const browserResult = await openBrowser(page);
+  return { status: 'ready', mode: 'browser', ...browserResult };
+}
+
+module.exports = { configPath, cli, openPage, openNodeHtml };
