@@ -32,7 +32,7 @@
 .topic-label{overflow-wrap:anywhere;white-space:pre-wrap;pointer-events:none}
 .topic[aria-busy=true] .topic-label{padding-right:48px}
 .page-mark{position:absolute;top:5px;right:7px;color:#7e8aa2;font-size:9.5px;font-weight:600;pointer-events:none}
-.hover-popover{position:fixed;z-index:25;max-width:min(380px,calc(100vw - 24px));overflow:hidden;padding:10px 13px;border-radius:10px;background:#222c40;color:#f3f6fc;border:1px solid #394764;box-shadow:0 12px 34px #141c2c3d;pointer-events:none;font-size:12.5px;line-height:1.62}
+.hover-popover{position:fixed;z-index:25;max-width:min(380px,calc(100vw - 24px));overflow:hidden;padding:10px 13px;border-radius:10px;background:rgba(34,44,64,.84);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);color:#f3f6fc;border:1px solid rgba(112,132,171,.58);box-shadow:0 12px 34px #141c2c3d;pointer-events:none;font-size:12.5px;line-height:1.62}
 #wb-subnode-tooltip{z-index:60;max-width:min(420px,calc(100vw - 32px))}
 .hover-popover-title{font-size:12px;font-weight:600;color:#b8ccff;margin-bottom:4px;display:flex;align-items:center;justify-content:space-between;gap:10px}
 .hover-popover-meta{font-size:11px;font-weight:400;color:#9ab0dc;white-space:nowrap}
