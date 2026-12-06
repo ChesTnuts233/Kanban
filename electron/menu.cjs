@@ -1,3 +1,4 @@
+const { translate, normalizeLocale } = require('../renderer/i18n.js');
 // 原生菜单只发送固定编辑命令，不向页面暴露通用 IPC。
 function menuTemplate(platform, dispatch) {
   if (platform !== 'darwin') return null;
@@ -11,13 +12,36 @@ function menuTemplate(platform, dispatch) {
     { label: '帮助', submenu: [command('help-open', '使用帮助')] }
   ];
 }
-function kanbanMenuTemplate(platform, dispatch) {
+function kanbanMenuTemplate(platform, dispatch, locale = 'zh-CN') {
   if (platform !== 'darwin') return null;
+  const lang = normalizeLocale(locale);
+  const t = key => translate(lang, key);
   const command = (id, label, accelerator) => ({ id, label, accelerator, click: () => dispatch(id) });
   return [
-    { label: 'Kanban', submenu: [{ role: 'about', label: '关于 Kanban' }, { type: 'separator' }, { role: 'services', label: '服务' }, { type: 'separator' }, { role: 'hide', label: '隐藏 Kanban' }, { role: 'hideOthers', label: '隐藏其他应用' }, { role: 'unhide', label: '显示全部' }, { type: 'separator' }, { role: 'quit', label: '退出 Kanban' }] },
-    { label: '编辑', submenu: [command('undo', '撤销', 'Command+Z'), command('redo', '重做', 'Command+Shift+Z'), { type: 'separator' }, { role: 'cut', label: '剪切' }, { role: 'copy', label: '拷贝' }, { role: 'paste', label: '粘贴' }, command('select-all', '全选', 'Command+A')] },
-    { role: 'windowMenu', label: '窗口' }
+    {
+      label: 'Kanban',
+      submenu: [
+        { role: 'about', label: t('mac.about') },
+        { type: 'separator' },
+        {
+          label: t('nav.language'),
+          submenu: [
+            { id: 'locale-zh', label: t('menu.langZh'), type: 'radio', checked: lang === 'zh-CN', click: () => dispatch('locale:zh-CN') },
+            { id: 'locale-en', label: t('menu.langEn'), type: 'radio', checked: lang === 'en', click: () => dispatch('locale:en') }
+          ]
+        },
+        { type: 'separator' },
+        { role: 'services', label: t('mac.services') },
+        { type: 'separator' },
+        { role: 'hide', label: t('mac.hide') },
+        { role: 'hideOthers', label: t('mac.hideOthers') },
+        { role: 'unhide', label: t('mac.unhide') },
+        { type: 'separator' },
+        { role: 'quit', label: t('mac.quit') }
+      ]
+    },
+    { label: t('mac.edit'), submenu: [command('undo', t('menu.undo'), 'Command+Z'), command('redo', t('menu.redo'), 'Command+Shift+Z'), { type: 'separator' }, { role: 'cut', label: t('mac.cut') }, { role: 'copy', label: t('mac.copy') }, { role: 'paste', label: t('mac.paste') }, command('select-all', t('menu.selectAll'), 'Command+A')] },
+    { role: 'windowMenu', label: t('mac.window') }
   ];
 }
 module.exports = { menuTemplate, kanbanMenuTemplate };

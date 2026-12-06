@@ -1,10 +1,13 @@
 const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('studio', {
+  settingsGet: () => ipcRenderer.invoke('settings:get'),
+  settingsSetLocale: locale => ipcRenderer.invoke('settings:set-locale',locale),
   providersList: () => ipcRenderer.invoke('providers:list'),
   providersSave: input => ipcRenderer.invoke('providers:save',input),
   providersRemove: id => ipcRenderer.invoke('providers:remove',id),
   providersModels: input => ipcRenderer.invoke('providers:models',input),
   runAi: input => ipcRenderer.invoke('kanban:run-ai',input),
+  onAgentRead: fn => ipcRenderer.on('kanban:agent-read',(_event,entry)=>fn(entry)),
   createOutput: input => ipcRenderer.invoke('kanban:create-output',input),
   importText: input => ipcRenderer.invoke('kanban:import-text',input),
   importProject: input => ipcRenderer.invoke('kanban:import-project',input),

@@ -8,6 +8,7 @@ const {atomicWrite,validateProject,readProject} = require('./storage.cjs');
 const {buildLinkedHtml} = require('./interaction.cjs');
 const {kanbanMenuTemplate} = require('./menu.cjs');
 const {AiProviderStore} = require('./ai-providers.cjs');
+const I18n = require('../renderer/i18n.js');
 if (process.env.STUDIO_TOOL_ROLE === 'kanban' && !process.connected) throw new Error('请通过 HUB 打开 Kanban');
 const hubMode = Boolean(process.connected && process.env.STUDIO_TOOL_ROLE === 'kanban');
 const channel = hubMode ? require('./tool-channel.cjs').createChannel(process) : null;
@@ -18,6 +19,41 @@ else if (debugMode && process.env.STUDIO_DEBUG_USER_DATA) app.setPath('userData'
 const indexPath=path.join(__dirname,'../renderer/kanban.html');
 const appIconPath=path.join(__dirname,'../assets/'+(app.isPackaged?'icon':'icon-debug')+(process.platform==='win32'?'.ico':'.png'));
 let library, mindmap, aiProviders, mainWindow, previewSessionReady=false, quitting=false, desktopReady=false;
+let currentLocale = I18n.DEFAULT_LOCALE, settingsQueue = Promise.resolve();
+const uiSettingsFile = () => path.join(app.getPath('userData'), 'ui-settings.json');
+const tr = (key, params) => I18n.translate(currentLocale, key, params);
+async function loadUiSettings() {
+  try {
+    const raw = JSON.parse(await fs.readFile(uiSettingsFile(), 'utf8'));
+    currentLocale = I18n.SUPPORTED_LOCALES.includes(raw?.locale) ? raw.locale : I18n.DEFAULT_LOCALE;
+  } catch {
+    currentLocale = I18n.DEFAULT_LOCALE;
+  }
+  return { locale: currentLocale };
+}
+function rebuildAppMenu() {
+  const template = kanbanMenuTemplate(process.platform, action => {
+    if (typeof action === 'string' && action.startsWith('locale:')) {
+      const next = action.slice('locale:'.length);
+      saveUiLocale(next).then(saved => mainWindow?.webContents.send('kanban:menu', 'locale:' + saved.locale)).catch(() => {});
+      return;
+    }
+    if (mainWindow && BrowserWindow.getFocusedWindow() === mainWindow) mainWindow.webContents.send('kanban:menu', action);
+  }, currentLocale);
+  Menu.setApplicationMenu(template ? Menu.buildFromTemplate(template) : null);
+}
+function saveUiLocale(nextLocale) {
+  if (!I18n.SUPPORTED_LOCALES.includes(nextLocale)) {
+    return Promise.reject(new Error('Unsupported locale'));
+  }
+  settingsQueue = settingsQueue.catch(() => {}).then(async () => {
+    currentLocale = nextLocale;
+    await atomicWrite(uiSettingsFile(), JSON.stringify({ version: 1, locale: currentLocale }, null, 2), true);
+    rebuildAppMenu();
+    return { locale: currentLocale };
+  });
+  return settingsQueue;
+}
 const previews=new Set();
 const allowedMethods = new Set(['list','links','find','register','rename','move','remove','connect','disconnect']);
 function trusted(event) { return event.sender === mainWindow?.webContents && event.senderFrame?.url === pathToFileURL(indexPath).href; }
@@ -59,26 +95,49 @@ if (hubMode) {
   process.on('disconnect',()=>mainWindow?.webContents.send('kanban:offline'));
 }
 function installKanbanHandlers() {
+  const logDir=hubMode ? path.join(path.dirname(process.env.STUDIO_EXCHANGE),'debug-logs') : process.env.STUDIO_DEBUG_LOG_DIR || path.join(app.getPath('userData'),'debug-logs');
+  const agentLog=require('./agent-log.cjs').createAgentLog(logDir);
+  agentLog.ready();
+  const permissions=require('./agent-files.cjs').createPermissions();
+  const authorize=(inputs,provider)=>permissions(inputs,provider,async (scope,dest)=>{
+    const answer=await dialog.showMessageBox(mainWindow,{type:'question',message:tr('dlg.authMessage'),detail:tr('dlg.authDetail',{scope,name:dest.name,baseUrl:dest.baseUrl}),buttons:[tr('dlg.cancel'),tr('dlg.allowRead')],defaultId:0,cancelId:0});
+    return answer.response===1;
+  });
+  handle('settings:get', async () => ({ locale: currentLocale }));
+  handle('settings:set-locale', locale => saveUiLocale(locale));
   handle('providers:list', () => aiProviders.list());
   handle('providers:save', input => aiProviders.saveProvider(input));
   handle('providers:remove', providerId => aiProviders.removeProvider(providerId));
   handle('providers:models', input => aiProviders.fetchModels(input));
-  handle('kanban:run-ai', async ({name, outputFormat, aiConfig, inputs, targetPageId}) => {
+  handle('kanban:run-ai', async ({name, outputFormat, aiConfig, inputs, targetPageId, deferOutput}) => {
     const safeName = typeof name === 'string' && name.trim() ? name.trim().slice(0, 100) : (outputFormat === 'markdown' ? 'AI Markdown 文档' : 'AI HTML 页面');
-    const generated = await aiProviders.generate({aiConfig, outputFormat, inputs});
+    const run=agentLog.start(aiConfig);
+    const report=(message,level='info')=>{
+      if (level === 'info' || level === 'error') run.record('agent',level,message);
+      mainWindow?.webContents.send('kanban:agent-read',{message:'['+run.id.slice(0,8)+'] '+message,level});
+    };
+    let generated;
+    try {
+      generated=await aiProviders.generate({name:safeName,aiConfig,outputFormat,inputs,authorize,report});
+      await run.record('generation-complete');
+    } catch(error) {
+      await run.record('generation-failed','error',error.message);
+      throw new Error('['+run.id.slice(0,8)+'] '+error.message);
+    }
+    if (deferOutput === true) return {...generated,name:safeName};
     if (generated.outputFormat === 'html') {
       const content = require('./html.cjs').prepareHtmlOutput(generated.content);
       const project = {format:'html-studio-v2',name:safeName,data:{pages:[{component:{tagName:'body',components:content}}]},js:'',activity:[]};
       const saved=typeof targetPageId==='string'&&targetPageId?await library.update(targetPageId,project):await library.create(project);
-      return {outputFormat:'html', pageId:saved.node.id, name:safeName, updated:Boolean(targetPageId)};
+      return {outputFormat:'html', pageId:saved.node.id, summary:generated.summary, name:safeName, updated:Boolean(targetPageId)};
     }
-    return {outputFormat:'markdown', content:generated.content, name:safeName};
+    return {outputFormat:'markdown', content:generated.content, summary:generated.summary, name:safeName};
   });
-  handle('kanban:create-output', async ({name,html}) => {
+  handle('kanban:create-output', async ({name,html,targetPageId}) => {
     if (typeof name !== 'string' || !name.trim() || name.length > 100 || typeof html !== 'string' || html.length > 1000000) throw new Error('页面名称或 HTML 内容无效。');
     const content = require('./html.cjs').prepareHtmlOutput(html);
     const project = {format:'html-studio-v2',name:name.trim(),data:{pages:[{component:{tagName:'body',components:content}}]},js:'',activity:[]};
-    return (await library.create(project)).node.id;
+    return (targetPageId ? await library.update(targetPageId,project) : await library.create(project)).node.id;
   });
   handle('kanban:import-text', async ({filePath} = {}) => {
     let file = null;
@@ -86,11 +145,11 @@ function installKanbanHandlers() {
       file = filePath;
     } else {
       const result = await dialog.showOpenDialog(mainWindow, {
-        title: '导入输入文本文件',
+        title: tr('dlg.importTextTitle'),
         properties: ['openFile'],
         filters: [
-          {name: '文本、Markdown 与代码文件', extensions: ['md','markdown','txt','json','html','css','js','ts','jsx','tsx','py','rs','go','yaml','yml','toml','csv','xml','sql','sh','ps1']},
-          {name: '所有文件', extensions: ['*']}
+          {name: tr('dlg.importTextFilter'), extensions: ['md','markdown','txt','json','html','css','js','ts','jsx','tsx','py','rs','go','yaml','yml','toml','csv','xml','sql','sh','ps1']},
+          {name: tr('dlg.allFilesFilter'), extensions: ['*']}
         ]
       });
       if (result.canceled || !result.filePaths?.[0]) return null;
@@ -111,7 +170,7 @@ function installKanbanHandlers() {
     } else if (process.env.STUDIO_TEST_USER_DATA && process.env.STUDIO_TEST_PROJECT_DIR) {
       directory = process.env.STUDIO_TEST_PROJECT_DIR;
     } else {
-      const result = await dialog.showOpenDialog(mainWindow, {title:'导入工程源码目录',properties:['openDirectory']});
+      const result = await dialog.showOpenDialog(mainWindow, {title:tr('dlg.importProjectTitle'),properties:['openDirectory']});
       if (result.canceled || !result.filePaths?.[0]) return null;
       directory = result.filePaths[0];
     }
@@ -125,9 +184,9 @@ function installKanbanHandlers() {
       file = targetPath;
     } else {
       const result = await dialog.showSaveDialog(mainWindow, {
-        title: '导出 Markdown 文档',
+        title: tr('dlg.exportMdTitle'),
         defaultPath: defaultName.toLowerCase().endsWith('.md') ? defaultName : defaultName + '.md',
-        filters: [{name: 'Markdown 文档', extensions: ['md', 'markdown']}]
+        filters: [{name: tr('dlg.exportMdFilter'), extensions: ['md', 'markdown']}]
       });
       if (result.canceled || !result.filePath) return {exported: false};
       file = /\.(md|markdown)$/i.test(result.filePath) ? result.filePath : result.filePath + '.md';
@@ -139,12 +198,12 @@ function installKanbanHandlers() {
   handle('mindmap:save', input => mindmap.save(input));
   handle('mindmap:export', async input => {
     const saved = await mindmap.save(input);
-    const result = await dialog.showSaveDialog(mainWindow, {title:'保存思维导图副本', defaultPath:'我的思维导图.kanban', filters:[{name:'Kanban 思维导图',extensions:['kanban']}]});
+    const result = await dialog.showSaveDialog(mainWindow, {title:tr('dlg.saveCopyTitle'), defaultPath:tr('dlg.saveCopyDefault'), filters:[{name:tr('dlg.mindmapFilter'),extensions:['kanban']}]});
     if (!result.canceled && result.filePath) await atomicWrite(result.filePath, JSON.stringify(saved,null,2), true);
     return {document:saved,exported:!result.canceled && Boolean(result.filePath)};
   });
   handle('mindmap:import', async () => {
-    const result = await dialog.showOpenDialog(mainWindow, {title:'打开思维导图',properties:['openFile'],filters:[{name:'Kanban 思维导图',extensions:['kanban','docmap']}]});
+    const result = await dialog.showOpenDialog(mainWindow, {title:tr('dlg.openMindmapTitle'),properties:['openFile'],filters:[{name:tr('dlg.mindmapFilter'),extensions:['kanban','docmap']}]});
     if (result.canceled) return null;
     const file = result.filePaths[0];
     if ((await fs.stat(file)).size > 8 * 1024 * 1024) throw new Error('思维导图文件超过 8 MB。');
@@ -181,7 +240,7 @@ async function createKanbanWindow() {
   mainWindow.on('close', event => {
     if (closing) return;
     event.preventDefault();
-    mindmap.queue.then(() => {closing = true; mainWindow?.close(); if (quitting) app.quit();}).catch(error => {quitting = false; dialog.showErrorBox('思维导图尚未保存', error.message);});
+    mindmap.queue.then(() => {closing = true; mainWindow?.close(); if (quitting) app.quit();}).catch(error => {quitting = false; dialog.showErrorBox(tr('dlg.unsavedTitle'), error.message);});
   });
   for (const event of ['maximize','unmaximize','enter-full-screen','leave-full-screen']) mainWindow.on(event, () => mainWindow?.webContents.send('kanban:window-state',{maximized:Boolean(mainWindow?.isMaximized() || mainWindow?.isFullScreen())}));
   mainWindow.webContents.setWindowOpenHandler(()=>({action:'deny'}));
@@ -204,7 +263,7 @@ else {
   aiProviders = new AiProviderStore(app.getPath('userData'), {safeStorage, testMode: Boolean(process.env.STUDIO_TEST_USER_DATA)});
   const activate = () => {
     if (quitting || !desktopReady) return;
-    if (!mainWindow) createKanbanWindow().catch(error => dialog.showErrorBox('Kanban 启动失败', error.message));
+    if (!mainWindow) createKanbanWindow().catch(error => dialog.showErrorBox(tr('dlg.startupFailed'), error.message));
     else { if (mainWindow.isMinimized()) mainWindow.restore(); mainWindow.show(); mainWindow.focus(); }
   };
   if (!hubMode) {
@@ -213,15 +272,13 @@ else {
     app.on('before-quit', () => { quitting = true; });
   }
   app.whenReady().then(async()=>{
+    await loadUiSettings();
     app.dock?.setIcon(appIconPath);
     installKanbanHandlers(); installLibraryHandlers();
-    const template = kanbanMenuTemplate(process.platform, action => {
-      if (mainWindow && BrowserWindow.getFocusedWindow() === mainWindow) mainWindow.webContents.send('kanban:menu', action);
-    });
-    Menu.setApplicationMenu(template ? Menu.buildFromTemplate(template) : null);
+    rebuildAppMenu();
     await createKanbanWindow();
     desktopReady = true;
-  }).catch(error=>{dialog.showErrorBox('Kanban 启动失败',error.message);app.exit(1);});
+  }).catch(error=>{dialog.showErrorBox(tr('dlg.startupFailed'),error.message);app.exit(1);});
 }
 app.on('window-all-closed',()=>{if(hubMode||process.platform!=='darwin'||quitting)app.quit();});
 
@@ -230,7 +287,7 @@ function installLibraryHandlers() {
   const bundleHash = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
   async function saveBundle(bundle) {
     const bytes=archive.encode(bundle);
-    const result=await dialog.showSaveDialog(mainWindow,{title:'保存 HTML 工程包',defaultPath:bundle.name.replace(/[<>:"/\\|?*]/g,'-')+'.editorhtml',filters:[{name:'HTML 工程包',extensions:['editorhtml']}]});
+    const result=await dialog.showSaveDialog(mainWindow,{title:tr('dlg.saveBundleTitle'),defaultPath:bundle.name.replace(/[<>:"/\\|?*]/g,'-')+'.editorhtml',filters:[{name:tr('dlg.bundleFilter'),extensions:['editorhtml']}]});
     if(result.canceled||!result.filePath)return null;
     const file=result.filePath.toLowerCase().endsWith('.editorhtml')?result.filePath:result.filePath+'.editorhtml';
     await atomicWrite(file,bytes,true);return {path:file,pages:bundle.nodes.length,links:bundle.links.length};
@@ -244,7 +301,7 @@ function installLibraryHandlers() {
     return saveBundle({...snapshot,nodes});
   });
   handle('bundle:import',async()=>{
-    const result=await dialog.showOpenDialog(mainWindow,{title:'打开 HTML 工程包',properties:['openFile'],filters:[{name:'HTML 工程包',extensions:['editorhtml']}]});
+    const result=await dialog.showOpenDialog(mainWindow,{title:tr('dlg.openBundleTitle'),properties:['openFile'],filters:[{name:tr('dlg.bundleFilter'),extensions:['editorhtml']}]});
     if(result.canceled||!result.filePaths?.[0])return null;
     const file=result.filePaths[0];if((await fs.stat(file)).size>archive.MAX_ZIP)throw new Error('工程包超过 64 MB。');
     return library.importBundle(archive.decode(await fs.readFile(file)));
@@ -265,7 +322,7 @@ function installLibraryHandlers() {
     const links=(await library.links()).filter(link=>ids.has(link.sourceId));
     const html=buildLinkedHtml({pages:input.pages,entryId:input.entryId,links});
     if(input.preview)return openPreview(html,'页面交互');
-    const result=await dialog.showSaveDialog(mainWindow,{title:'导出关联页面（单个 HTML）',defaultPath:'交互页面.html',filters:[{name:'HTML',extensions:['html']}]});
+    const result=await dialog.showSaveDialog(mainWindow,{title:tr('dlg.publishTitle'),defaultPath:tr('dlg.publishDefault'),filters:[{name:'HTML',extensions:['html']}]});
     if(result.canceled||!result.filePath)return null;
     await atomicWrite(result.filePath,html);return result.filePath;
   });
@@ -273,14 +330,14 @@ function installLibraryHandlers() {
   handle('library:move', input => library.move(input.id,input.parentId));
   handle('library:remove', async input => {
     const node=await library.find(input.id);
-    const {response}=await dialog.showMessageBox(mainWindow,{type:'question',title:'从首页移除页面？',message:'移除“'+node.name+'”？',detail:'不删除工程文件。子页面将移到上一级；与此页面有关的交互连接会一起移除。',buttons:['取消','移除'],defaultId:0,cancelId:0});
+    const {response}=await dialog.showMessageBox(mainWindow,{type:'question',title:tr('dlg.removePageTitle'),message:tr('dlg.removePageMessage',{name:node.name}),detail:tr('dlg.removePageDetail'),buttons:[tr('dlg.cancel'),tr('dlg.removeConfirm')],defaultId:0,cancelId:0});
     return response===1 ? library.remove(input.id) : false;
   });
 }
 async function openPreview(html,name) {
     const file = path.join(app.getPath('temp'), 'html-studio-' + crypto.randomUUID() + '.html');
     await fs.writeFile(file, html, 'utf8');
-    const win = new BrowserWindow({ title: (name || '页面') + ' · 预览', width: 1120, height: 800, show: !process.env.STUDIO_TEST_USER_DATA, autoHideMenuBar: true, icon: appIconPath, webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, partition: 'studio-preview' } });
+    const win = new BrowserWindow({ title: (name || 'Page') + tr('dlg.previewSuffix'), width: 1120, height: 800, show: !process.env.STUDIO_TEST_USER_DATA, autoHideMenuBar: true, icon: appIconPath, webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, partition: 'studio-preview' } });
     previews.add(win);
     if (!previewSessionReady) { win.webContents.session.on('will-download', event => event.preventDefault()); previewSessionReady = true; }
     win.webContents.session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));

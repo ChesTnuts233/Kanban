@@ -3,6 +3,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { atomicWrite } = require('./storage.cjs');
 const Model = require('../renderer/mindmap-model.js');
+const {runOpenCode} = require('./opencode-runner.cjs');
 
 const DEFAULT_PROVIDERS = [
   { id: 'sub2api', name: 'Sub2API', protocol: 'sub2api', baseUrl: 'https://your-sub2api-host.example/v1', builtin: true, models: [] },
@@ -51,39 +52,6 @@ function resolveEndpoints(protocol, rawUrl) {
   };
 }
 
-function extractResponsesText(payload) {
-  if (typeof payload?.output_text === 'string') return payload.output_text;
-  if (!Array.isArray(payload?.output)) return '';
-  return payload.output.flatMap(item => Array.isArray(item?.content) ? item.content : [])
-    .map(part => typeof part?.text === 'string' ? part.text : typeof part?.output_text === 'string' ? part.output_text : '')
-    .join('');
-}
-
-function parseResponsesSse(raw) {
-  const deltas = [];
-  let completed = null;
-  for (const line of String(raw || '').split(/\r?\n/)) {
-    if (!line.startsWith('data:')) continue;
-    const data = line.slice(5).trim();
-    if (!data || data === '[DONE]') continue;
-    let event;
-    try { event = JSON.parse(data); } catch { continue; }
-    if (event?.type === 'response.output_text.delta' && typeof event.delta === 'string') deltas.push(event.delta);
-    if (event?.type === 'response.completed') completed = event.response || event;
-    if (event?.type === 'error') throw new Error(event?.error?.message || event?.message || 'Sub2API 流式响应返回错误。');
-  }
-  return deltas.length ? deltas.join('') : extractResponsesText(completed);
-}
-
-async function readResponsesText(response) {
-  const contentType = response.headers?.get?.('content-type') || '';
-  if (typeof response.text === 'function') {
-    const raw = await response.text();
-    if (/text\/event-stream/i.test(contentType) || /^\s*(?:event:|data:)/m.test(raw)) return parseResponsesSse(raw);
-    try { return extractResponsesText(JSON.parse(raw)); } catch { throw new Error('模型接口返回的内容不是合法 JSON 或 SSE。'); }
-  }
-  try { return extractResponsesText(await response.json()); } catch { throw new Error('模型接口返回的内容不是合法 JSON 或 SSE。'); }
-}
 
 function unwrapCodeFence(raw, format) {
   const trimmed = String(raw ?? '').trim();
@@ -94,27 +62,56 @@ function unwrapCodeFence(raw, format) {
   return match ? match[1].trim() : trimmed;
 }
 
-function buildMessages(outputFormat, inputs) {
-  if (!['html', 'markdown'].includes(outputFormat)) {
-    throw new Error('AI 节点输出类型目前仅限 HTML 或 Markdown 文档。');
+function extractSummaryAndContent(raw, format) {
+  const unwrapped = unwrapCodeFence(raw, format);
+  const match = unwrapped.match(/^\s*NODE_SUMMARY\s*[:：]\s*([^\r\n]+)\r?\n(?:\s*---+\s*\r?\n)?([\s\S]+)$/i);
+  if (match) {
+    const summary = match[1].trim().replace(/^["'「『]|["'」』]$/g, '').slice(0, 160);
+    const content = unwrapCodeFence(match[2], format);
+    return {
+      content,
+      summary: summary || Model.summarizeContent(content, format)
+    };
   }
-  if (!Array.isArray(inputs) || !inputs.length) {
-    throw new Error('请先连接至少一个输入节点（任务说明、提示词或文本内容）到该 AI 节点。');
+  return {
+    content: unwrapped,
+    summary: Model.summarizeContent(unwrapped, format)
+  };
+}
+
+function normalizeInputEntries(inputs) {
+  if (inputs && typeof inputs === 'object' && !Array.isArray(inputs)) {
+    return Model.inputRoles
+      .map(role => ({
+        role,
+        name: Model.roleLabels[role] || role,
+        content: String(inputs[role] ?? '').trim()
+      }))
+      .filter(item => item.content.length > 0);
   }
-  const normalized = inputs
+  if (!Array.isArray(inputs)) return [];
+  return inputs
     .map(item => ({
       role: Model.inputRoles.includes(item?.role) ? item.role : 'text',
-      name: String(item?.name || '输入').trim().slice(0, 100),
+      name: String(item?.name || Model.roleLabels[item?.role] || '输入').trim().slice(0, 100),
       content: String(item?.content ?? '').trim()
     }))
     .filter(item => item.content.length > 0);
+}
+
+function buildMessages(outputFormat, inputs, nodeName = '') {
+  if (!['html', 'markdown'].includes(outputFormat)) {
+    throw new Error('节点输出类型目前仅限 HTML 或 Markdown 文档。');
+  }
+  const normalized = normalizeInputEntries(inputs);
   if (!normalized.length) {
-    throw new Error('已连接的输入节点内容为空，请先填写任务说明、提示词或文本内容。');
+    throw new Error('请先在节点工作台左侧填写至少一项输入（任务说明、提示词或文本内容）。');
   }
 
+  const summaryRule = '请在最终回复的第一行先输出 `NODE_SUMMARY: <用 1～2 句简明中文概括本思维导图节点的核心内容，不超过 80 字>`，第二行输出 `---`，从第三行起紧接着输出正文：';
   const formatInstruction = outputFormat === 'html'
-    ? '请根据提供的任务说明与输入内容，直接输出完整、语义清晰、响应式的静态 HTML 文档（可包含内联 <style> 样式，不要包含外部脚本，不要用 ```html 代码块包裹，不要输出额外解释）。'
-    : '请根据提供的任务说明与输入内容，直接输出结构清晰的 Markdown 文档正文（不要用最外层 ```markdown 代码块包裹整篇文档）。';
+    ? summaryRule + '直接输出完整、语义清晰、响应式的静态 HTML 文档（可包含内联 <style> 样式，不要包含外部脚本，正文不要用 ```html 代码块包裹，也不要夹带额外解释）。'
+    : summaryRule + '直接输出结构清晰的 Markdown 文档正文（正文不要用最外层 ```markdown 代码块包裹整篇文档）。';
 
   const prompts = normalized.filter(i => i.role === 'prompt');
   const tasks = normalized.filter(i => i.role === 'task');
@@ -122,18 +119,20 @@ function buildMessages(outputFormat, inputs) {
 
   const systemText = [
     formatInstruction,
-    ...prompts.map(p => p.content)
+    ...prompts.map(p => (prompts.length > 1 || (p.name && p.name !== '提示词')) ? `【提示词：${p.name}】\n${p.content}` : p.content)
   ].join('\n\n');
 
+  const titleLine = typeof nodeName === 'string' && nodeName.trim() ? [`【当前思维导图节点：${nodeName.trim().slice(0, 100)}】`] : [];
   const userSections = [
+    ...titleLine,
     ...tasks.map(t => `【任务说明：${t.name}】\n${t.content}`),
     ...texts.map(t => `【输入文本：${t.name}】\n${t.content}`)
   ];
-  const userText = userSections.length
+  const userText = (tasks.length || texts.length)
     ? userSections.join('\n\n')
-    : prompts.map(p => p.content).join('\n\n');
+    : [...titleLine, ...prompts.map(p => p.content)].join('\n\n');
 
-  return { systemText, userText };
+  return { systemText, userText, normalizedInputs: normalized };
 }
 
 class AiProviderStore {
@@ -141,6 +140,7 @@ class AiProviderStore {
     this.file = path.join(directory, 'ai-providers.json');
     this.safeStorage = options.safeStorage || null;
     this.fetchImpl = options.fetchImpl || globalThis.fetch;
+    this.runAgent = options.runAgent || runOpenCode;
     this.testMode = Boolean(options.testMode);
     this.memoryKeys = new Map();
     this.queue = Promise.resolve();
@@ -343,138 +343,26 @@ class AiProviderStore {
     return { models, modelsUrl: endpoints.modelsUrl };
   }
 
-  async generate({ aiConfig, outputFormat, inputs, signal }) {
+  async generate({ name, aiConfig, outputFormat, inputs, signal, authorize, report }) {
     const validCfg = Model.validateAiConfig(aiConfig);
-    if (!validCfg.providerId) throw new Error('请先在 AI 节点中选择模型提供商。');
-    if (!validCfg.model.trim()) throw new Error('请先在 AI 节点中选择或填写模型名称。');
+    if (!validCfg.providerId) throw new Error('请先选择模型提供商。');
+    if (!validCfg.model.trim()) throw new Error('请先选择或填写模型名称。');
 
     await this.queue.catch(() => {});
     const state = await this.readRaw();
     const provider = state.providers.find(p => p.id === validCfg.providerId);
-    if (!provider) throw new Error('所选模型提供商不存在，请在 AI 节点中重新选择。');
+    if (!provider) throw new Error('所选模型提供商不存在，请重新选择。');
 
     const protocol = provider.protocol || 'openai';
     const endpoints = resolveEndpoints(protocol, provider.baseUrl);
     const apiKey = this.resolveKey(provider);
-    const { systemText, userText } = buildMessages(outputFormat, inputs);
-
-    const headers = { 'Content-Type': 'application/json' };
-    let requestBody;
-
-    if (protocol === 'anthropic') {
-      headers['anthropic-version'] = '2023-06-01';
-      if (apiKey) headers['x-api-key'] = apiKey;
-      requestBody = {
-        model: validCfg.model.trim(),
-        max_tokens: validCfg.maxTokens || 4096,
-        system: systemText,
-        messages: [{ role: 'user', content: userText }],
-        ...(validCfg.temperature !== null ? { temperature: validCfg.temperature } : {}),
-        ...(validCfg.topP !== null ? { top_p: validCfg.topP } : {})
-      };
-    } else if (protocol === 'sub2api') {
-      if (apiKey) headers.Authorization = 'Bearer ' + apiKey;
-      headers.Accept = 'text/event-stream, application/json';
-      requestBody = {
-        model: validCfg.model.trim(),
-        instructions: systemText,
-        input: [{ role: 'user', content: [{ type: 'input_text', text: userText }] }],
-        stream: true,
-        ...(validCfg.temperature !== null ? { temperature: validCfg.temperature } : {}),
-        ...(validCfg.topP !== null ? { top_p: validCfg.topP } : {}),
-        ...(validCfg.maxTokens !== null ? { max_output_tokens: validCfg.maxTokens } : {}),
-        ...(validCfg.reasoningEffort ? { reasoning: { effort: validCfg.reasoningEffort } } : {})
-      };
-    } else {
-      if (apiKey) headers.Authorization = 'Bearer ' + apiKey;
-      requestBody = {
-        model: validCfg.model.trim(),
-        stream: false,
-        messages: [
-          { role: 'system', content: systemText },
-          { role: 'user', content: userText }
-        ],
-        ...(validCfg.temperature !== null ? { temperature: validCfg.temperature } : {}),
-        ...(validCfg.topP !== null ? { top_p: validCfg.topP } : {}),
-        ...(validCfg.maxTokens !== null ? { max_tokens: validCfg.maxTokens } : {}),
-        ...(validCfg.reasoningEffort ? { reasoning_effort: validCfg.reasoningEffort } : {})
-      };
-    }
-
-    const signals = [AbortSignal.timeout((validCfg.timeoutSeconds || 120) * 1000)];
-    if (signal) signals.push(signal);
-
-    let rawText = '';
-    const attempts = protocol === 'sub2api' ? [
-      { url: endpoints.responsesUrl, headers, body: requestBody, parser: 'responses' },
-      {
-        url: endpoints.chatUrl, headers, parser: 'openai',
-        body: {
-          model: validCfg.model.trim(), stream: false,
-          messages: [{ role: 'system', content: systemText }, { role: 'user', content: userText }],
-          ...(validCfg.temperature !== null ? { temperature: validCfg.temperature } : {}),
-          ...(validCfg.topP !== null ? { top_p: validCfg.topP } : {}),
-          ...(validCfg.maxTokens !== null ? { max_tokens: validCfg.maxTokens } : {}),
-          ...(validCfg.reasoningEffort ? { reasoning_effort: validCfg.reasoningEffort } : {})
-        }
-      },
-      {
-        url: endpoints.messagesUrl, headers: { ...headers, 'anthropic-version': '2023-06-01' }, parser: 'anthropic',
-        body: {
-          model: validCfg.model.trim(), max_tokens: validCfg.maxTokens || 4096, system: systemText,
-          messages: [{ role: 'user', content: userText }],
-          ...(validCfg.temperature !== null ? { temperature: validCfg.temperature } : {}),
-          ...(validCfg.topP !== null ? { top_p: validCfg.topP } : {})
-        }
-      }
-    ] : [{ url: endpoints.chatUrl, headers, body: requestBody, parser: protocol }];
-
-    for (let index = 0; index < attempts.length; index++) {
-      const attempt = attempts[index];
-      let response;
-      try {
-        response = await this.fetchImpl(attempt.url, {
-          method: 'POST', headers: attempt.headers, redirect: 'error',
-          signal: AbortSignal.any(signals), body: JSON.stringify(attempt.body)
-        });
-      } catch (error) {
-        if (signal?.aborted) throw new Error('已取消模型生成请求。');
-        if (error.name === 'TimeoutError') throw new Error('模型生成超时，可在 AI 节点参数中调大超时秒数。');
-        throw new Error('无法连接模型接口（' + attempt.url + '）：请检查地址、密钥与网络。');
-      }
-      if (!response.ok) {
-        if (protocol === 'sub2api' && response.status === 404 && index < attempts.length - 1) continue;
-        const explanations = { 401: 'API Key 无效或未配置', 403: '接口拒绝访问', 404: '接口路径或模型不存在', 429: '请求过于频繁或额度不足' };
-        throw new Error('模型接口返回 HTTP ' + response.status + '：' + (explanations[response.status] || '服务端请求失败') + '。');
-      }
-
-      if (attempt.parser === 'responses') {
-        rawText = await readResponsesText(response);
-      } else {
-        let payload;
-        try { payload = await response.json(); } catch { throw new Error('模型接口返回的内容不是合法 JSON。'); }
-        if (attempt.parser === 'anthropic') {
-          rawText = Array.isArray(payload?.content)
-            ? payload.content.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n')
-            : '';
-        } else {
-          const msgContent = payload?.choices?.[0]?.message?.content;
-          if (typeof msgContent === 'string') rawText = msgContent;
-          else if (Array.isArray(msgContent)) rawText = msgContent.map(part => part?.text || '').join('');
-        }
-      }
-      break;
-    }
-
-    if (!rawText.trim()) {
-      throw new Error('模型返回内容为空，未生成输出节点。');
-    }
-
-    const cleaned = unwrapCodeFence(rawText, outputFormat);
-    if (outputFormat === 'markdown' && cleaned.length > 500000) {
-      throw new Error('生成的 Markdown 文档超过 500 KB 上限。');
-    }
-    return { outputFormat, content: cleaned };
+    const { systemText, userText, normalizedInputs } = buildMessages(outputFormat, inputs, name);
+    const scope = authorize && await authorize(normalizedInputs,{id:provider.id,name:provider.name,baseUrl:endpoints.baseUrl});
+    const timeout=AbortSignal.timeout((validCfg.timeoutSeconds || 120)*1000);
+    const raw=await this.runAgent({directory:path.dirname(this.file),scope,protocol,baseUrl:endpoints.baseUrl,apiKey,cfg:validCfg,systemText,userText,report,signal:signal?AbortSignal.any([timeout,signal]):timeout});
+    const {content,summary}=extractSummaryAndContent(raw,outputFormat);
+    if(!content.trim() || content.length>(outputFormat==='html'?1000000:500000)) throw Error('OpenCode 输出为空或超限。');
+    return {outputFormat,content,summary};
   }
 }
 
@@ -482,8 +370,8 @@ module.exports = {
   DEFAULT_PROVIDERS,
   AiProviderStore,
   resolveEndpoints,
-  extractResponsesText,
-  parseResponsesSse,
   unwrapCodeFence,
+  extractSummaryAndContent,
+  normalizeInputEntries,
   buildMessages
 };

@@ -1,9 +1,14 @@
 (() => {
   'use strict';
-  const M = window.MindmapModel, MD = window.MarkdownView, $ = id => document.getElementById(id);
+  const M = window.MindmapModel, MD = window.MarkdownView, R = window.OrthogonalRouter, $ = id => document.getElementById(id);
+  const i18n = window.KanbanI18n.createTranslator('zh-CN');
+  const t = (key, params) => i18n.t(key, params);
   const surface = $('map'), board = $('board'), nodeLayer = $('nodes'), svg = $('edges'), menu = $('menu');
+  const nodeTooltip = $('node-tooltip'), wbSubnodeTooltip = $('wb-subnode-tooltip');
   let data = { ...M.empty(), revision: 0 }, selected = new Set(), selectedEdge = null;
-  let providersCache = [];
+  let providersCache = [], lastRouting = null, windowMaximized = false;
+  const workingAi = new Set();
+  let documentEpoch = 0;
   let zoom = 1, tx = 100, ty = 140, busy = false, gesture = null, linkSource = null, space = false;
   let history = [], future = [], queue = Promise.resolve(), toastTimer, editing = null, refreshPending = false;
   const uuid = () => crypto.randomUUID();
@@ -12,25 +17,64 @@
 
   async function call(promise) {
     const result = await promise;
-    if (!result?.ok) throw new Error(result?.error || '操作失败');
+    if (!result?.ok) throw new Error(result?.error || t('toast.operationFailed'));
     return result.data;
   }
+
+  function logEntry(text, level = 'info') {
+    const isError = level === true || level === 'error';
+    const normalizedLevel = isError ? 'error' : (typeof level === 'string' && level ? level : 'info');
+    const rows = $('console-rows'), row = document.createElement('div');
+    const follow = rows.hidden || rows.scrollTop + rows.clientHeight >= rows.scrollHeight - 4;
+    row.className = 'console-entry';
+    row.dataset.level = normalizedLevel;
+    const safe = String(text).replace(/Bearer\s+[^\s,;]+|\bsk-[a-zA-Z0-9_-]+/gi, t('console.redacted')).slice(0, 1500);
+    const tag = isError ? 'ERROR' : (normalizedLevel === 'summary' || normalizedLevel === 'thought' ? 'THINK' : 'INFO');
+    row.textContent = new Date().toLocaleTimeString() + '  ' + tag + '  ' + safe;
+    rows.append(row);
+    if (rows.childElementCount > 300) rows.firstChild.remove();
+    $('console-summary').textContent = row.textContent.replace(/\s+/g, ' ');
+    $('console-summary').dataset.level = row.dataset.level;
+    if (follow) rows.scrollTop = rows.scrollHeight;
+  }
+
+  $('console-toggle').onclick = () => {
+    const open = document.body.classList.toggle('console-open');
+    $('console-rows').hidden = !open;
+    $('console-toggle').setAttribute('aria-expanded', String(open));
+    $('console-toggle').textContent = open ? 'Console ▾' : 'Console ▴';
+    if (open) $('console-rows').scrollTop = $('console-rows').scrollHeight;
+  };
+  $('console-clear').onclick = () => {
+    $('console-rows').replaceChildren();
+    $('console-summary').textContent = t('console.empty');
+    delete $('console-summary').dataset.level;
+  };
+
   function toast(text, error = false) {
+    logEntry(text, error);
     clearTimeout(toastTimer);
     $('toast').textContent = text;
     $('toast').className = error ? 'error' : '';
     $('toast').hidden = false;
     if (!error) toastTimer = setTimeout(() => $('toast').hidden = true, 2800);
   }
-  function run(fn) {
+
+  function run(fn, onError = error => toast(error.message, true)) {
     queue = queue.then(async () => {
       busy = true;
       try { return await fn(); }
       finally { busy = false; }
-    }).catch(error => toast(error.message, true));
+    }).catch(onError);
     return queue;
   }
+
   function snapshot() { return M.clone(data); }
+
+  window.studio.onAgentRead(({ message, level }) => {
+    const prefix = level === 'summary' ? t('console.prefixSummary') : level === 'thought' ? t('console.prefixThought') : t('console.prefixAgent');
+    logEntry(prefix + message, level || 'info');
+  });
 
   async function persist(before, remember = true) {
     try {
@@ -39,6 +83,7 @@
       render();
     } catch (error) { data = before; render(); throw error; }
   }
+
   function change(fn) {
     return run(async () => {
       const before = snapshot();
@@ -47,20 +92,29 @@
       await persist(before);
     });
   }
+
   async function loadProviders() {
     const info = await call(window.studio.providersList());
     providersCache = info.providers || [];
     return providersCache;
   }
+
   async function sync() {
     await loadProviders();
     data = await call(window.studio.mindmapLoad());
     render();
   }
+
   function requestRefresh() { if (gesture || editing) { refreshPending = true; return; } run(sync); }
   function finishInteraction() { if (refreshPending) { refreshPending = false; requestRefresh(); } }
   const world = (x, y) => { const r = surface.getBoundingClientRect(); return { x: (x - r.left - tx) / zoom, y: (y - r.top - ty) / zoom }; };
-  function transform() { board.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + zoom + ')'; }
+  function transform() {
+    board.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + zoom + ')';
+    if (!nodeTooltip.hidden) {
+      if (gesture || space || editing || linkSource || !hoveredNode) hideNodeTooltip();
+      else showNodeTooltip(hoveredNode);
+    }
+  }
   function setZoom(value, x = surface.clientWidth / 2, y = surface.clientHeight / 2) {
     value = Math.max(.2, Math.min(2.5, value));
     tx = x - (x - tx) * value / zoom;
@@ -68,22 +122,38 @@
     zoom = value;
     transform();
   }
+
   function fit() {
     const nodes = M.visible(data);
-    if (!nodes.length) { zoom = 1; tx = surface.clientWidth / 2 - 92; ty = surface.clientHeight / 2 - 27; transform(); return; }
-    const left = Math.min(...nodes.map(n => n.x)), top = Math.min(...nodes.map(n => n.y));
-    const width = Math.max(...nodes.map(n => n.x + 184)) - left, height = Math.max(...nodes.map(n => n.y + 76)) - top;
-    zoom = Math.max(.2, Math.min(1.15, (surface.clientWidth - 120) / width, (surface.clientHeight - 120) / height));
+    if (!nodes.length) { zoom = 1; tx = surface.clientWidth / 2 - 92; ty = surface.clientHeight / 2 - 22; transform(); return; }
+    let left = Math.min(...nodes.map(n => n.x)), top = Math.min(...nodes.map(n => n.y));
+    let right = Math.max(...nodes.map(n => n.x + 184)), bottom = Math.max(...nodes.map(n => n.y + height(n.id)));
+    if (lastRouting) {
+      for (const rel of lastRouting.relationshipPaths) {
+        for (const [px, py] of rel.points) {
+          left = Math.min(left, px - 12);
+          right = Math.max(right, px + 12);
+          top = Math.min(top, py - 12);
+          bottom = Math.max(bottom, py + 12);
+        }
+      }
+    }
+    const width = right - left, heightMax = bottom - top;
+    zoom = Math.max(.2, Math.min(1.15, (surface.clientWidth - 120) / width, (surface.clientHeight - 120) / Math.max(76, heightMax)));
     tx = (surface.clientWidth - width * zoom) / 2 - left * zoom;
-    ty = (surface.clientHeight - height * zoom) / 2 - top * zoom;
+    ty = (surface.clientHeight - Math.max(76, heightMax) * zoom) / 2 - top * zoom;
     transform();
   }
+
+  let hoveredNode = null, hoveredEdge = null;
+
   function choose(id, additive = false) {
     selectedEdge = null;
     if (!additive) selected.clear();
     if (id) additive && selected.has(id) ? selected.delete(id) : selected.add(id);
     selection();
   }
+
   function selection() {
     for (const card of nodeLayer.children) {
       const yes = selected.has(card.dataset.id);
@@ -91,91 +161,339 @@
       card.setAttribute('aria-selected', String(yes));
     }
     drawEdges();
+    applyFocusSpotlight();
   }
+
   function svgElement(tag, attrs) {
     const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
     for (const [key, value] of Object.entries(attrs)) el.setAttribute(key, value);
     return el;
   }
-  function height(id) { return [...nodeLayer.children].find(c => c.dataset.id === id)?.offsetHeight || 54; }
-  function curve(a, b) {
-    const right = b.x >= a.x, sx = a.x + (right ? 184 : 0), ex = b.x + (right ? 0 : 184);
-    const sy = a.y + height(a.id) / 2, ey = b.y + height(b.id) / 2;
-    const bend = Math.max(50, Math.abs(ex - sx) * .5) * (right ? 1 : -1);
-    return 'M ' + sx + ' ' + sy + ' C ' + (sx + bend) + ' ' + sy + ' ' + (ex - bend) + ' ' + ey + ' ' + ex + ' ' + ey;
+
+  function nodeMeta(n) {
+    let depth = 0, cur = n, topBranch = n;
+    const seen = new Set();
+    while (cur?.parentId && !seen.has(cur.id)) {
+      seen.add(cur.id);
+      const p = node(cur.parentId);
+      if (!p) break;
+      topBranch = cur;
+      cur = p;
+      depth++;
+    }
+    const parent = n?.parentId ? node(n.parentId) : null;
+    const side = !parent ? 'center' : (n.x < parent.x ? 'left' : 'right');
+    const color = (n?.color && n.color !== 'neutral') ? n.color : (topBranch?.color || 'neutral');
+    return { depth, side, color };
   }
+
+  function height(id) { return [...nodeLayer.children].find(c => c.dataset.id === id)?.offsetHeight || 44; }
+
+  function appendArrowDefs() {
+    const defs = svgElement('defs', {});
+    const mk = (id, fill) => {
+      const marker = svgElement('marker', { id, viewBox: '0 0 10 10', refX: '8.5', refY: '5', markerWidth: '6.5', markerHeight: '6.5', orient: 'auto' });
+      marker.append(svgElement('path', { d: 'M 0 1.5 L 9 5 L 0 8.5 z', fill }));
+      return marker;
+    };
+    defs.append(mk('rel-arrow', '#7b8ba8'), mk('rel-arrow-active', '#526bd6'));
+    svg.append(defs);
+  }
+
   function drawEdges() {
     svg.replaceChildren();
-    const visible = new Set(M.visible(data).map(n => n.id));
-    for (const n of data.nodes) if (visible.has(n.id) && visible.has(n.parentId)) svg.append(svgElement('path', { d: curve(node(n.parentId), n), class: 'branch' }));
-    for (const edge of data.edges) {
-      if (!visible.has(edge.source) || !visible.has(edge.target)) continue;
-      const a = node(edge.source), b = node(edge.target), d = curve(a, b);
+    appendArrowDefs();
+    const visibleNodes = M.visible(data);
+    const visibleIds = new Set(visibleNodes.map(n => n.id));
+    const visibleEdges = data.edges.filter(e => visibleIds.has(e.source) && visibleIds.has(e.target));
+    const routed = R.routeMindmap(visibleNodes, visibleEdges, height);
+    lastRouting = routed;
+
+    for (const bp of routed.branchPaths) {
+      const child = node(bp.childId);
+      if (!child) continue;
+      const meta = nodeMeta(child);
+      svg.append(svgElement('path', {
+        d: bp.d,
+        class: 'branch' + (meta.depth === 1 ? ' trunk' : ''),
+        'data-color': meta.color,
+        'data-child': bp.childId,
+        'data-parent': bp.parentId
+      }));
+    }
+
+    const edgeById = new Map(visibleEdges.map(e => [e.id, e]));
+    for (const rp of routed.relationshipPaths) {
+      const edge = edgeById.get(rp.id);
+      if (!edge) continue;
+      const { d, mx, my } = rp;
       const hit = svgElement('path', { d, class: 'edge-hit', 'data-edge': edge.id });
-      const path = svgElement('path', { d, class: 'relationship' + (selectedEdge === edge.id ? ' selected' : ''), 'data-edge': edge.id });
-      for (const el of [hit, path]) el.onclick = e => { e.stopPropagation(); selected.clear(); selectedEdge = edge.id; selection(); };
+      const path = svgElement('path', {
+        d,
+        class: 'relationship' + (selectedEdge === edge.id ? ' selected' : ''),
+        'data-edge': edge.id,
+        'marker-end': selectedEdge === edge.id ? 'url(#rel-arrow-active)' : 'url(#rel-arrow)'
+      });
+      for (const el of [hit, path]) {
+        el.onclick = e => { e.stopPropagation(); selected.clear(); selectedEdge = edge.id; selection(); };
+        el.onpointerenter = () => { hoveredEdge = edge.id; applyFocusSpotlight(); };
+        el.onpointerleave = () => { if (hoveredEdge === edge.id) { hoveredEdge = null; applyFocusSpotlight(); } };
+      }
       svg.append(hit, path);
       if (edge.label) {
-        const text = svgElement('text', { x: (a.x + b.x) / 2 + 92, y: (a.y + b.y) / 2 + 20, class: 'edge-label', 'text-anchor': 'middle' });
+        const text = svgElement('text', { x: mx, y: my, class: 'edge-label', 'text-anchor': 'middle', 'data-edge-label': edge.id });
         text.textContent = edge.label;
         svg.append(text);
       }
     }
   }
 
-  function badgeTextFor(n) {
-    if (n.kind === 'ai') return 'AI';
-    if (n.kind === 'input') return M.roleLabels[n.inputRole] || '文本输入';
-    if (n.kind === 'markdown') return 'MD';
-    if (n.kind === 'html' || n.pageId) return 'HTML';
-    return '';
+  function applyFocusSpotlight() {
+    if (gesture || linkSource || editing) {
+      surface.classList.remove('has-focus');
+      return;
+    }
+    const focusId = (hoveredNode && node(hoveredNode)) ? hoveredNode : (selected.size === 1 ? [...selected][0] : null);
+    const activeEdgeId = hoveredEdge || selectedEdge;
+    if (!focusId && !activeEdgeId) {
+      surface.classList.remove('has-focus');
+      for (const card of nodeLayer.children) card.classList.remove('focus-keep', 'related-peer');
+      for (const rel of svg.querySelectorAll('.relationship')) {
+        const isSel = rel.dataset.edge === selectedEdge;
+        rel.classList.toggle('active-rel', isSel);
+        rel.setAttribute('marker-end', isSel ? 'url(#rel-arrow-active)' : 'url(#rel-arrow)');
+      }
+      for (const lbl of svg.querySelectorAll('.edge-label')) lbl.classList.toggle('active-rel', lbl.dataset.edgeLabel === selectedEdge);
+      return;
+    }
+
+    const keepNodes = new Set(), peerNodes = new Set(), keepBranchChildren = new Set(), activeRels = new Set();
+    if (focusId && node(focusId)) {
+      let cur = node(focusId);
+      while (cur) {
+        keepNodes.add(cur.id);
+        if (cur.parentId) keepBranchChildren.add(cur.id);
+        cur = cur.parentId ? node(cur.parentId) : null;
+      }
+      for (const descId of M.descendants(data, focusId)) {
+        keepNodes.add(descId);
+        if (descId !== focusId) keepBranchChildren.add(descId);
+      }
+      for (const edge of data.edges) {
+        if (edge.source === focusId || edge.target === focusId) {
+          activeRels.add(edge.id);
+          const other = edge.source === focusId ? edge.target : edge.source;
+          keepNodes.add(other);
+          peerNodes.add(other);
+        }
+      }
+    }
+    if (activeEdgeId) {
+      const e = data.edges.find(item => item.id === activeEdgeId);
+      if (e) {
+        activeRels.add(e.id);
+        keepNodes.add(e.source);
+        keepNodes.add(e.target);
+        peerNodes.add(e.source);
+        peerNodes.add(e.target);
+      }
+    }
+
+    surface.classList.add('has-focus');
+    for (const card of nodeLayer.children) {
+      const cid = card.dataset.id;
+      card.classList.toggle('focus-keep', keepNodes.has(cid));
+      card.classList.toggle('related-peer', peerNodes.has(cid) && cid !== focusId);
+    }
+    for (const br of svg.querySelectorAll('.branch')) {
+      br.classList.toggle('focus-keep', keepBranchChildren.has(br.dataset.child));
+    }
+    for (const rel of svg.querySelectorAll('.relationship')) {
+      const on = activeRels.has(rel.dataset.edge);
+      rel.classList.toggle('active-rel', on);
+      rel.setAttribute('marker-end', on ? 'url(#rel-arrow-active)' : 'url(#rel-arrow)');
+    }
+    for (const lbl of svg.querySelectorAll('.edge-label')) {
+      lbl.classList.toggle('active-rel', activeRels.has(lbl.dataset.edgeLabel));
+    }
   }
 
-  function subtitleFor(n) {
-    if (n.kind === 'ai') {
-      const cfg = n.aiConfig || {};
-      const providerName = providersCache.find(p => p.id === cfg.providerId)?.name || cfg.providerId || '未选服务商';
-      return cfg.model ? providerName + ' · ' + cfg.model : providerName + ' · 待选模型';
+  function badgeTextFor(n) {
+    return workingAi.has(n.id) ? t('node.working') : '';
+  }
+
+  function positionPopover(el, anchorRect, preferSide = 'bottom') {
+    const isCanvas = el === nodeTooltip;
+    const topBound = isCanvas ? 50 : 12;
+    const consoleH = isCanvas ? ($('console-bar')?.offsetHeight || 32) : 0;
+    const bottomBound = innerHeight - consoleH - 10;
+    const leftBound = 10;
+    const rightBound = innerWidth - 10;
+
+    el.style.left = leftBound + 'px';
+    el.style.top = topBound + 'px';
+    el.style.maxHeight = Math.max(120, bottomBound - topBound) + 'px';
+    const w = el.offsetWidth;
+    const h = el.offsetHeight;
+    let left, top;
+
+    if (preferSide === 'right') {
+      if (anchorRect.right + 12 + w <= rightBound) {
+        left = anchorRect.right + 12;
+        top = anchorRect.top - 4;
+      } else if (anchorRect.left - 12 - w >= leftBound) {
+        left = anchorRect.left - 12 - w;
+        top = anchorRect.top - 4;
+      } else {
+        preferSide = 'bottom';
+      }
     }
-    if (n.kind === 'input' && n.content) {
-      return n.content.trim().replace(/\s+/g, ' ').slice(0, 26);
+
+    if (preferSide !== 'right') {
+      left = anchorRect.left + (anchorRect.width - w) / 2;
+      if (anchorRect.bottom + 8 + h <= bottomBound) {
+        top = anchorRect.bottom + 8;
+      } else if (anchorRect.top - 8 - h >= topBound) {
+        top = anchorRect.top - 8 - h;
+      } else if (anchorRect.right + 10 + w <= rightBound) {
+        left = anchorRect.right + 10;
+        top = anchorRect.top;
+      } else if (anchorRect.left - 10 - w >= leftBound) {
+        left = anchorRect.left - 10 - w;
+        top = anchorRect.top;
+      } else {
+        top = bottomBound - h;
+      }
     }
-    if (n.kind === 'markdown') {
-      const len = (n.content || '').length;
-      return 'Markdown · ' + len + ' 字';
+
+    left = Math.max(leftBound, Math.min(left, rightBound - w));
+    top = Math.max(topBound, Math.min(top, bottomBound - h));
+    el.style.left = Math.round(left) + 'px';
+    el.style.top = Math.round(top) + 'px';
+  }
+
+  function hideNodeTooltip() {
+    nodeTooltip.hidden = true;
+    nodeTooltip.replaceChildren();
+    delete nodeTooltip.dataset.forNode;
+  }
+
+  function hideWbSubnodeTooltip() {
+    wbSubnodeTooltip.hidden = true;
+    wbSubnodeTooltip.replaceChildren();
+    delete wbSubnodeTooltip.dataset.forSubnode;
+  }
+
+  function showNodeTooltip(id) {
+    if (gesture || space || editing || linkSource || !menu.hidden || document.querySelector('dialog[open]')) {
+      hideNodeTooltip();
+      return;
     }
-    return '';
+    const n = node(id);
+    const summary = n?.summary?.trim() || '';
+    const note = n?.note?.trim() || '';
+    const card = [...nodeLayer.children].find(c => c.dataset.id === id);
+    if (!n || !card || (!summary && !note)) {
+      hideNodeTooltip();
+      return;
+    }
+
+    nodeTooltip.replaceChildren();
+    const head = document.createElement('div');
+    head.className = 'hover-popover-title';
+    head.textContent = n.name;
+    nodeTooltip.append(head);
+
+    if (summary) {
+      const body = document.createElement('p');
+      body.className = 'hover-popover-body';
+      body.textContent = summary;
+      nodeTooltip.append(body);
+    }
+    if (note) {
+      const noteEl = document.createElement(summary ? 'div' : 'p');
+      noteEl.className = summary ? 'hover-popover-note' : 'hover-popover-body';
+      noteEl.textContent = summary ? t('node.notePrefix') + note : note;
+      nodeTooltip.append(noteEl);
+    }
+
+    nodeTooltip.dataset.forNode = n.id;
+    nodeTooltip.hidden = false;
+    positionPopover(nodeTooltip, card.getBoundingClientRect(), 'bottom');
+  }
+
+  function showWbSubnodeTooltip(item, cardEl) {
+    const content = (item?.content || '').trim();
+    if (!content || !cardEl || !$('workbench-dialog').open) {
+      hideWbSubnodeTooltip();
+      return;
+    }
+    wbSubnodeTooltip.replaceChildren();
+    const head = document.createElement('div');
+    head.className = 'hover-popover-title';
+    const roleText = i18n.roleLabel(item.role);
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = roleText + ' · ' + ((item.name || '').trim() || roleText);
+    const metaSpan = document.createElement('span');
+    metaSpan.className = 'hover-popover-meta';
+    metaSpan.textContent = t('wb.charCount', { count: item.content.length });
+    head.append(titleSpan, metaSpan);
+
+    const body = document.createElement('p');
+    body.className = 'hover-popover-body';
+    const maxPreview = 3200;
+    body.textContent = content.length > maxPreview
+      ? content.slice(0, maxPreview) + t('wb.subnodeTruncated', { count: item.content.length })
+      : content;
+    wbSubnodeTooltip.append(head, body);
+    wbSubnodeTooltip.dataset.forSubnode = item.id;
+    wbSubnodeTooltip.hidden = false;
+    positionPopover(wbSubnodeTooltip, cardEl.getBoundingClientRect(), 'right');
   }
 
   function render() {
     if (editing) return;
     const visible = M.visible(data), ids = new Set(visible.map(n => n.id));
     selected = new Set([...selected].filter(id => ids.has(id)));
+    hoveredNode = null;
+    hoveredEdge = null;
+    hideNodeTooltip();
     nodeLayer.replaceChildren();
     for (const n of visible) {
+      const meta = nodeMeta(n);
       const card = document.createElement('div');
       card.className = 'topic' + (!n.parentId ? ' root' : '');
       card.dataset.id = n.id;
-      if (n.kind) card.dataset.kind = n.kind;
+      card.dataset.depth = String(meta.depth);
+      card.dataset.side = meta.side;
+      card.setAttribute('aria-busy', String(workingAi.has(n.id)));
       card.dataset.color = n.color || 'neutral';
       card.setAttribute('role', 'treeitem');
       card.tabIndex = 0;
       card.setAttribute('aria-label', n.name);
       card.style.left = n.x + 'px';
       card.style.top = n.y + 'px';
+      card.onpointerenter = e => {
+        hoveredNode = n.id;
+        applyFocusSpotlight();
+        if (!e.target.closest('.port,.fold')) showNodeTooltip(n.id);
+      };
+      card.onpointermove = e => {
+        if (e.target.closest('.port,.fold')) hideNodeTooltip();
+        else if (hoveredNode === n.id && nodeTooltip.hidden) showNodeTooltip(n.id);
+      };
+      card.onpointerleave = () => {
+        if (hoveredNode === n.id) {
+          hoveredNode = null;
+          applyFocusSpotlight();
+        }
+        if (nodeTooltip.dataset.forNode === n.id) hideNodeTooltip();
+      };
 
       const label = document.createElement('span');
       label.className = 'topic-label';
       label.textContent = n.name;
       card.append(label);
-
-      const sub = subtitleFor(n);
-      if (sub) {
-        const subEl = document.createElement('span');
-        subEl.className = 'topic-sub';
-        subEl.textContent = sub;
-        card.append(subEl);
-      }
 
       const badge = badgeTextFor(n);
       if (badge) {
@@ -184,16 +502,9 @@
         mark.textContent = badge;
         card.append(mark);
       }
-      if (n.note) {
-        const mark = document.createElement('span');
-        mark.className = 'note-mark';
-        mark.textContent = '≡';
-        mark.title = n.note;
-        card.append(mark);
-      }
       const port = document.createElement('span');
       port.className = 'port';
-      port.title = '拖到目标节点建立连线';
+      port.title = t('node.portTitle');
       card.append(port);
 
       const kids = data.nodes.filter(k => k.parentId === n.id);
@@ -201,7 +512,7 @@
         const fold = document.createElement('span');
         fold.className = 'fold' + (!n.collapsed ? ' expanded' : '');
         fold.textContent = n.collapsed ? String(M.descendants(data, n.id).size - 1) : '−';
-        fold.title = n.collapsed ? '展开分支' : '折叠分支';
+        fold.title = n.collapsed ? t('node.expandBranch') : t('node.collapseBranch');
         fold.onclick = e => { e.stopPropagation(); change(() => n.collapsed = !n.collapsed); };
         card.setAttribute('aria-expanded', String(!n.collapsed));
         card.append(fold);
@@ -211,10 +522,7 @@
         if (e.target.closest('.port,.fold') || busy) return;
         e.preventDefault();
         choose(n.id);
-        if (n.kind === 'ai') openAiDialog(n, n);
-        else if (n.kind === 'input') openInputDialog(n.inputRole, n, n);
-        else if (n.kind === 'markdown') openMarkdownDialog(n);
-        else rename(n.id);
+        openWorkbench(n.id);
       };
       nodeLayer.append(card);
     }
@@ -225,6 +533,7 @@
 
   function closeMenu() { menu.hidden = true; document.querySelectorAll('[data-menu]').forEach(b => b.setAttribute('aria-expanded', 'false')); }
   function showMenu(items, x, y) {
+    hideNodeTooltip();
     closeMenu();
     menu.replaceChildren();
     for (const item of items) {
@@ -235,6 +544,7 @@
       button.setAttribute('role', 'menuitem');
       button.disabled = !enabled;
       const name = document.createElement('span');
+      button.setAttribute('aria-label', label);
       name.textContent = label;
       button.append(name);
       if (shortcut) { const hint = document.createElement('kbd'); hint.textContent = shortcut; button.append(hint); }
@@ -249,7 +559,7 @@
 
   function nextFreeSpot(point) {
     const p = { x: Math.round(point.x), y: Math.round(point.y) };
-    while (data.nodes.some(k => Math.abs(k.x - p.x) < 190 && Math.abs(k.y - p.y) < 70)) p.y += 96;
+    while (data.nodes.some(k => Math.abs(k.x - p.x) < 190 && Math.abs(k.y - p.y) < 58)) p.y += 76;
     return p;
   }
 
@@ -260,7 +570,7 @@
       const parent = node(parentId);
       if (parent) parent.collapsed = false;
       const spot = nextFreeSpot(position);
-      const n = { id: uuid(), name: parent ? '分支主题' : '中心主题', parentId: parentId || null, x: spot.x, y: spot.y, color: parent?.color || 'neutral', note: '' };
+      const n = { id: uuid(), name: parent ? t('node.branchDefault') : t('node.rootDefault'), parentId: parentId || null, x: spot.x, y: spot.y, color: parent?.color || 'neutral', note: '' };
       data.nodes.push(n);
       await persist(before);
       choose(n.id);
@@ -273,11 +583,12 @@
     const n = node(id), card = [...nodeLayer.children].find(c => c.dataset.id === id);
     if (!n || !card) return;
     editing = id;
+    hideNodeTooltip();
     const input = document.createElement('input');
     input.className = 'rename';
     input.maxLength = 100;
     input.value = n.name;
-    input.setAttribute('aria-label', '节点名称');
+    input.setAttribute('aria-label', t('node.renameAria'));
     card.querySelector('.topic-label').replaceWith(input);
     input.focus();
     input.select();
@@ -312,7 +623,9 @@
         return span;
       })
     );
-    $('provider-models-status').textContent = models.length ? `已获取 ${models.length} 个可用模型` : '尚未拉取模型列表（也可在 AI 节点直接手填模型名）';
+    $('provider-models-status').textContent = models.length
+      ? t('provider.modelsCount', { count: models.length })
+      : t('provider.modelsEmptyHint');
   }
 
   function populateProviderForm(id) {
@@ -321,9 +634,9 @@
     if (existing) {
       $('provider-name').value = existing.name;
       $('provider-protocol').value = existing.protocol || 'openai';
-      $('provider-base-url').value = existing.baseUrl;
+      $('provider-base-url').value = existing.baseUrl || '';
       $('provider-api-key').value = '';
-      $('provider-api-key').placeholder = existing.hasKey ? '已加密保存（留空保持不变，输入新值可更新）' : '填写 API Key（本地免密服务可留空）';
+      $('provider-api-key').placeholder = existing.hasKey ? t('provider.apiKeySavedPlaceholder') : t('provider.apiKeyPlaceholder');
       $('provider-clear-key').disabled = !existing.hasKey;
       $('provider-delete').disabled = Boolean(existing.builtin);
       draftModels = [...(existing.models || [])];
@@ -332,7 +645,7 @@
       $('provider-protocol').value = 'openai';
       $('provider-base-url').value = '';
       $('provider-api-key').value = '';
-      $('provider-api-key').placeholder = '填写 API Key';
+      $('provider-api-key').placeholder = t('provider.apiKeyPlaceholder');
       $('provider-clear-key').disabled = true;
       $('provider-delete').disabled = true;
       draftModels = [];
@@ -346,10 +659,10 @@
       ...providersCache.map(p => {
         const opt = document.createElement('option');
         opt.value = p.id;
-        opt.textContent = p.name + (p.hasKey ? '（已配密钥）' : '');
+        opt.textContent = p.name + (p.hasKey ? t('provider.hasKeySuffix') : '');
         return opt;
       }),
-      Object.assign(document.createElement('option'), { value: '__new__', textContent: '+ 新增自定义服务商…' })
+      Object.assign(document.createElement('option'), { value: '__new__', textContent: t('provider.newOption') })
     );
     sel.value = selectedId && (selectedId === '__new__' || providersCache.some(p => p.id === selectedId))
       ? selectedId
@@ -360,7 +673,10 @@
   async function openProviderSettings(preferId = null) {
     await loadProviders();
     rebuildProviderSelect(preferId || providersCache[0]?.id);
-    if (!$('provider-dialog').open) $('provider-dialog').showModal();
+    if (!$('provider-dialog').open) {
+      hideNodeTooltip();
+      $('provider-dialog').showModal();
+    }
     $('provider-name').focus();
   }
 
@@ -368,7 +684,7 @@
   $('provider-cancel').onclick = () => $('provider-dialog').close();
 
   $('provider-fetch-models').onclick = () => run(async () => {
-    $('provider-models-status').textContent = '正在获取模型列表…';
+    $('provider-models-status').textContent = t('provider.modelsFetching');
     const result = await call(window.studio.providersModels({
       providerId: currentProviderId || undefined,
       protocol: $('provider-protocol').value,
@@ -378,8 +694,8 @@
     draftModels = result.models || [];
     await loadProviders();
     renderModelChips(draftModels);
-    if ($('ai-dialog').open) refreshAiProviderDropdown($('ai-provider').value);
-    toast(`已获取 ${draftModels.length} 个模型`);
+    if ($('workbench-dialog').open) refreshWbProviderDropdown($('wb-provider').value);
+    toast(t('toast.modelsFetched', { count: draftModels.length }));
   });
 
   $('provider-clear-key').onclick = () => run(async () => {
@@ -393,7 +709,7 @@
     }));
     providersCache = saved.providers;
     rebuildProviderSelect(currentProviderId);
-    toast('已清空该服务商的保存密钥');
+    toast(t('toast.keyCleared'));
   });
 
   $('provider-delete').onclick = () => run(async () => {
@@ -401,9 +717,9 @@
     const res = await call(window.studio.providersRemove(currentProviderId));
     providersCache = res.providers;
     rebuildProviderSelect(providersCache[0]?.id);
-    if ($('ai-dialog').open) refreshAiProviderDropdown();
+    if ($('workbench-dialog').open) refreshWbProviderDropdown();
     render();
-    toast('已删除自定义服务商');
+    toast(t('toast.providerDeleted'));
   });
 
   $('provider-form').onsubmit = e => {
@@ -419,33 +735,222 @@
       }));
       providersCache = saved.providers;
       rebuildProviderSelect(saved.provider.id);
-      if ($('ai-dialog').open) refreshAiProviderDropdown(saved.provider.id);
+      if ($('workbench-dialog').open) refreshWbProviderDropdown(saved.provider.id);
       render();
       $('provider-dialog').close();
-      toast('模型服务商已保存');
+      toast(t('toast.providerSaved'));
     });
   };
 
-  // ==================== AI 节点配置（仅提供商 + 模型 + 模型参数） ====================
-  let aiDraft = null, aiSubmitting = false;
+  // ==================== 节点内嵌三段式工作台（多输入子节点 → AI 模型 → 输出与简介） ====================
+  let wbState = null;
+  const roleCaptionFor = role => t(role === 'prompt' ? 'wb.caption.prompt' : role === 'text' ? 'wb.caption.text' : 'wb.caption.task');
 
-  function refreshAiModelDropdown(providerId, currentModel = '') {
+  function activeWbSubnode() {
+    if (!wbState || !wbState.activeInputId) return null;
+    return wbState.inputs.find(item => item.id === wbState.activeInputId) || null;
+  }
+
+  function nextSubnodeName(role) {
+    const base = i18n.roleLabel(role);
+    if (!wbState) return base;
+    const used = new Set(wbState.inputs.map(i => (i.name || '').trim()));
+    if (!used.has(base)) return base;
+    let idx = 2;
+    while (used.has(base + ' ' + idx)) idx++;
+    return base + ' ' + idx;
+  }
+
+  function flushActiveSubnode() {
+    const item = activeWbSubnode();
+    if (!item) return;
+    const nextRole = M.inputRoles.includes($('wb-input-role').value) ? $('wb-input-role').value : 'task';
+    item.role = nextRole;
+    item.name = $('wb-input-name').value.trim() || i18n.roleLabel(nextRole);
+    item.content = $('wb-input-content').value;
+  }
+
+  function populateSubnodeEditor() {
+    const item = activeWbSubnode();
+    if (!item) {
+      $('wb-subnode-editor').hidden = true;
+      return;
+    }
+    $('wb-subnode-editor').hidden = false;
+    $('wb-input-name').value = item.name || i18n.roleLabel(item.role);
+    $('wb-input-role').value = item.role;
+    $('wb-input-caption').textContent = roleCaptionFor(item.role);
+    $('wb-input-content').value = item.content || '';
+    $('wb-input-count').textContent = t('wb.charCount', { count: item.content.length });
+  }
+
+  function renderWbSubnodes() {
+    if (!wbState) return;
+    hideWbSubnodeTooltip();
+    const count = wbState.inputs.length;
+    $('wb-subnode-summary').textContent = t('wb.subnodeCount', { count });
+    $('wb-subnode-canvas').hidden = count === 0;
+    $('wb-subnode-empty').hidden = count > 0;
+    $('wb-subnode-editor').hidden = !activeWbSubnode();
+    const listEl = $('wb-subnode-list');
+    listEl.dataset.multi = String(count > 1);
+    listEl.replaceChildren(...wbState.inputs.map(item => {
+      const isSelected = item.id === wbState.activeInputId;
+      const roleText = i18n.roleLabel(item.role);
+      const card = document.createElement('div');
+      card.className = 'wb-subnode' + (isSelected ? ' active' : '');
+      card.dataset.subnodeId = item.id;
+      card.dataset.role = item.role;
+      card.setAttribute('role', 'option');
+      card.setAttribute('aria-selected', String(isSelected));
+      card.tabIndex = 0;
+
+      const top = document.createElement('div');
+      top.className = 'wb-subnode-top';
+      const badge = document.createElement('span');
+      badge.className = 'wb-subnode-badge';
+      badge.textContent = roleText;
+      const title = document.createElement('span');
+      title.className = 'wb-subnode-title';
+      title.textContent = (item.name || '').trim() || roleText;
+      const len = document.createElement('span');
+      len.className = 'wb-subnode-len';
+      len.textContent = item.content.trim() ? t('wb.charCount', { count: item.content.length }) : t('wb.subnodeEmptyTag');
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'wb-subnode-del';
+      del.setAttribute('aria-label', t('wb.deleteSubnodeAria', { name: title.textContent }));
+      del.title = t('wb.deleteSubnodeTitle');
+      del.textContent = '×';
+      del.onclick = e => {
+        e.stopPropagation();
+        removeWbSubnode(item.id);
+      };
+      top.append(badge, title, len, del);
+
+      card.append(top);
+      card.onpointerenter = e => { if (!e.target.closest('.wb-subnode-del')) showWbSubnodeTooltip(item, card); };
+      card.onpointerleave = () => { if (wbSubnodeTooltip.dataset.forSubnode === item.id) hideWbSubnodeTooltip(); };
+      card.onclick = () => selectWbSubnode(item.id);
+      card.onkeydown = e => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          selectWbSubnode(item.id, true);
+        }
+      };
+      return card;
+    }));
+  }
+
+  function syncActiveSubnodeCard() {
+    const item = activeWbSubnode();
+    if (!item) return;
+    const role = M.inputRoles.includes($('wb-input-role').value) ? $('wb-input-role').value : 'task';
+    const roleText = i18n.roleLabel(role);
+    item.role = role;
+    item.name = $('wb-input-name').value;
+    item.content = $('wb-input-content').value;
+    $('wb-input-caption').textContent = roleCaptionFor(role);
+    $('wb-input-count').textContent = t('wb.charCount', { count: item.content.length });
+
+    const card = [...$('wb-subnode-list').children].find(el => el.dataset.subnodeId === item.id);
+    if (!card) return;
+    card.dataset.role = role;
+    card.querySelector('.wb-subnode-badge').textContent = roleText;
+    card.querySelector('.wb-subnode-title').textContent = item.name.trim() || roleText;
+    card.querySelector('.wb-subnode-len').textContent = item.content.trim() ? t('wb.charCount', { count: item.content.length }) : t('wb.subnodeEmptyTag');
+    if (wbSubnodeTooltip.dataset.forSubnode === item.id) showWbSubnodeTooltip(item, card);
+  }
+
+  function selectWbSubnode(subId, focusEditor = false) {
+    if (!wbState) return;
+    flushActiveSubnode();
+    wbState.activeInputId = wbState.inputs.some(i => i.id === subId) ? subId : (wbState.inputs[0]?.id || null);
+    populateSubnodeEditor();
+    renderWbSubnodes();
+    if (focusEditor && !$('wb-subnode-editor').hidden) $('wb-input-content').focus();
+  }
+
+  function addWbSubnode(role = 'task', initial = {}) {
+    if (!wbState) return;
+    flushActiveSubnode();
+    if (wbState.inputs.length >= 50) {
+      toast(t('toast.maxSubnodes'), true);
+      return;
+    }
+    const validRole = M.inputRoles.includes(role) ? role : 'task';
+    const created = {
+      id: 'in-' + uuid().slice(0, 8),
+      role: validRole,
+      name: (initial.name || '').trim().slice(0, 100) || nextSubnodeName(validRole),
+      content: typeof initial.content === 'string' ? initial.content : ''
+    };
+    wbState.inputs.push(created);
+    wbState.activeInputId = created.id;
+    populateSubnodeEditor();
+    renderWbSubnodes();
+    $('wb-subnode-list').lastElementChild?.scrollIntoView({ block: 'nearest' });
+    $('wb-input-content').focus();
+  }
+
+  function removeWbSubnode(subId) {
+    if (!wbState) return;
+    flushActiveSubnode();
+    const idx = wbState.inputs.findIndex(i => i.id === subId);
+    if (idx < 0) return;
+    wbState.inputs.splice(idx, 1);
+    if (wbState.activeInputId === subId) {
+      wbState.activeInputId = wbState.inputs[Math.min(idx, wbState.inputs.length - 1)]?.id || null;
+    }
+    populateSubnodeEditor();
+    renderWbSubnodes();
+  }
+
+  function setMdMode(mode) {
+    $('md-workspace').dataset.mode = mode;
+    document.querySelectorAll('[data-md-mode]').forEach(btn => btn.classList.toggle('active', btn.dataset.mdMode === mode));
+    if (mode !== 'edit') $('md-preview').innerHTML = MD.renderMarkdown($('md-source').value);
+  }
+
+  function syncWbOutputFormatUI(format, hasPageId = false) {
+    const isHtml = format === 'html';
+    $('wb-output-format').value = isHtml ? 'html' : 'markdown';
+    $('wb-out-markdown').hidden = isHtml;
+    $('wb-md-controls').hidden = isHtml;
+    $('wb-out-html').hidden = !isHtml;
+    $('wb-html-controls').hidden = !isHtml;
+    $('wb-html-status').textContent = hasPageId ? t('wb.htmlStatusLinked') : t('wb.htmlStatusEmpty');
+    syncWbRunButtonState(wbState?.id, hasPageId);
+  }
+
+  function syncWbRunButtonState(id, hasPageId = Boolean(id && node(id)?.pageId)) {
+    if (!id || wbState?.id !== id) return;
+    const running = workingAi.has(id);
+    const fmt = $('wb-output-format').value === 'html' ? t('wb.formatHtml') : t('wb.formatMarkdown');
+    const hasExisting = $('wb-output-format').value === 'html' ? hasPageId : Boolean($('md-source').value.trim());
+    $('wb-busy-badge').hidden = !running;
+    $('wb-run-ai').disabled = running;
+    $('wb-run-ai').textContent = running
+      ? t('wb.runBusy')
+      : t(hasExisting ? 'wb.runUpdate' : 'wb.runGenerate', { format: fmt });
+  }
+
+  function refreshWbModelDropdown(providerId, currentModel = '') {
     const provider = providersCache.find(p => p.id === providerId);
     const models = provider?.models || [];
-    const sel = $('ai-model-select');
+    const sel = $('wb-model-select');
     sel.replaceChildren(
       Object.assign(document.createElement('option'), {
         value: '',
-        textContent: models.length ? `-- 从 ${models.length} 个已拉取模型中选择 --` : '-- 暂无缓存列表（可点右侧刷新或下方手填） --'
+        textContent: models.length ? t('wb.quickModelChoose', { count: models.length }) : t('wb.quickModelNone')
       }),
       ...models.map(m => Object.assign(document.createElement('option'), { value: m, textContent: m }))
     );
-    if (currentModel && models.includes(currentModel)) sel.value = currentModel;
-    else sel.value = '';
+    sel.value = currentModel && models.includes(currentModel) ? currentModel : '';
   }
 
-  function refreshAiProviderDropdown(preferProviderId = null) {
-    const sel = $('ai-provider');
+  function refreshWbProviderDropdown(preferProviderId = null) {
+    const sel = $('wb-provider');
     sel.replaceChildren(...providersCache.map(p => Object.assign(document.createElement('option'), {
       value: p.id,
       textContent: p.name
@@ -454,299 +959,183 @@
       ? preferProviderId
       : (providersCache[0]?.id || 'openai');
     sel.value = target;
-    refreshAiModelDropdown(target, $('ai-model').value.trim());
+    refreshWbModelDropdown(target, $('wb-model').value.trim());
   }
 
-  function connectedInputsFor(aiId) {
-    if (!aiId) return [];
-    return data.edges
-      .filter(e => e.target === aiId && e.targetPort === 'input')
-      .map(e => node(e.source))
-      .filter(n => n && n.kind === 'input');
-  }
-
-  function openAiDialog(point, existing = null) {
+  function openWorkbench(id, initialRole = null) {
     run(async () => {
       await loadProviders();
-      aiDraft = { point, existing };
-      const cfg = M.defaultAiConfig(existing?.aiConfig || { providerId: providersCache[0]?.id || 'openai' });
-      $('ai-dialog-title').textContent = existing ? '配置 AI 节点（提供商 · 模型 · 参数）' : '新建 AI 节点';
-      $('ai-node-name').value = existing?.name || 'AI 节点';
-      $('ai-model').value = cfg.model || '';
-      refreshAiProviderDropdown(cfg.providerId);
-      $('ai-temperature').value = cfg.temperature ?? '';
-      $('ai-top-p').value = cfg.topP ?? '';
-      $('ai-max-tokens').value = cfg.maxTokens ?? '';
-      $('ai-reasoning').value = cfg.reasoningEffort || '';
-      $('ai-timeout').value = cfg.timeoutSeconds ?? 120;
+      const target = node(id);
+      if (!target) return;
+      const fallbackProvider = providersCache[0]?.id || 'openai';
+      const ai = M.defaultNodeAi(target.ai || { outputFormat: target.pageId ? 'html' : 'markdown' }, fallbackProvider);
+      let items = M.normalizeInputs(ai.inputs).map(item => ({ ...item }));
+      const preferRole = initialRole && M.inputRoles.includes(initialRole) ? initialRole : null;
+      if (!items.length) {
+        const startRole = preferRole || 'task';
+        items = [{ id: 'in-' + uuid().slice(0, 8), role: startRole, name: i18n.roleLabel(startRole), content: '' }];
+      }
+      const startItem = (preferRole && items.find(i => i.role === preferRole)) || items[0];
 
-      const inputs = connectedInputsFor(existing?.id);
-      $('ai-connected-summary').textContent = inputs.length
-        ? `已连入 ${inputs.length} 个输入节点：${inputs.map(i => `${i.name}（${M.roleLabels[i.inputRole] || '文本'}）`).join('、')}。输出限定为 HTML 或 Markdown 文档。`
-        : '任务说明、提示词与文本内容均作为独立输入节点连入；AI 节点内部仅保存提供商、模型及模型参数。';
+      wbState = {
+        id: target.id,
+        activeInputId: startItem?.id || null,
+        inputs: items
+      };
 
-      $('ai-dialog').showModal();
-      $('ai-node-name').focus();
-      $('ai-node-name').select();
+      $('wb-error').textContent = '';
+      $('wb-save').disabled = false;
+      $('wb-node-name').value = target.name;
+      $('wb-node-color').value = target.color || 'neutral';
+      $('wb-node-note').value = target.note || '';
+      $('wb-note-fold').open = Boolean(target.note && target.note.trim());
+      $('wb-summary').value = target.summary || '';
+      $('wb-model').value = ai.config.model || '';
+      refreshWbProviderDropdown(ai.config.providerId);
+      $('wb-temperature').value = ai.config.temperature ?? '';
+      $('wb-top-p').value = ai.config.topP ?? '';
+      $('wb-max-tokens').value = ai.config.maxTokens ?? '';
+      $('wb-reasoning').value = ai.config.reasoningEffort || '';
+      $('wb-timeout').value = ai.config.timeoutSeconds ?? 120;
+
+      $('md-source').value = ai.markdown || '';
+      setMdMode(ai.markdown ? 'preview' : 'split');
+      $('wb-html-source').value = '';
+
+      populateSubnodeEditor();
+      renderWbSubnodes();
+      syncWbOutputFormatUI(ai.outputFormat, Boolean(target.pageId));
+
+      if (!$('workbench-dialog').open) {
+        hideNodeTooltip();
+        $('workbench-dialog').showModal();
+      }
+      $('wb-input-content').focus();
     });
   }
 
-  $('ai-provider').onchange = () => refreshAiModelDropdown($('ai-provider').value, $('ai-model').value.trim());
-  $('ai-model-select').onchange = () => { if ($('ai-model-select').value) $('ai-model').value = $('ai-model-select').value; };
-  $('ai-manage-providers').onclick = () => openProviderSettings($('ai-provider').value);
-  $('ai-refresh-models').onclick = () => run(async () => {
-    const providerId = $('ai-provider').value;
-    const result = await call(window.studio.providersModels({ providerId }));
-    await loadProviders();
-    refreshAiModelDropdown(providerId, $('ai-model').value.trim() || result.models?.[0] || '');
-    if (!$('ai-model').value.trim() && result.models?.[0]) $('ai-model').value = result.models[0];
-    toast(`已刷新 ${result.models.length} 个模型`);
-  });
-  $('ai-cancel').onclick = () => $('ai-dialog').close();
-
-  $('ai-form').onsubmit = e => {
-    e.preventDefault();
-    if (!aiDraft || aiSubmitting) return;
-    const name = $('ai-node-name').value.trim();
-    if (!name) return;
+  function readWorkbenchForm() {
+    flushActiveSubnode();
     const parseOptNum = raw => raw.trim() === '' ? null : Number(raw);
     const parseOptInt = raw => raw.trim() === '' ? null : Number.parseInt(raw, 10);
-
-    aiSubmitting = true;
-    run(async () => {
-      const aiConfig = M.validateAiConfig({
-        providerId: $('ai-provider').value,
-        model: $('ai-model').value.trim(),
-        temperature: parseOptNum($('ai-temperature').value),
-        topP: parseOptNum($('ai-top-p').value),
-        maxTokens: parseOptInt($('ai-max-tokens').value),
-        reasoningEffort: $('ai-reasoning').value,
-        timeoutSeconds: parseOptInt($('ai-timeout').value) ?? 120
-      });
-      const before = snapshot();
-      if (aiDraft.existing) {
-        const target = node(aiDraft.existing.id);
-        target.name = name;
-        target.aiConfig = aiConfig;
-      } else {
-        const spot = nextFreeSpot(aiDraft.point);
-        const created = { id: uuid(), kind: 'ai', name, parentId: null, x: spot.x, y: spot.y, color: 'purple', aiConfig };
-        data.nodes.push(created);
-        choose(created.id);
-      }
-      await persist(before);
-      $('ai-dialog').close();
-      if (!aiDraft.existing) fit();
-    }).finally(() => { aiSubmitting = false; });
-  };
-
-  // ==================== 输入节点（任务说明 / 提示词 / 文本素材） ====================
-  let inputDraft = null;
-  const roleDefaultTitles = { task: '任务说明', prompt: '系统提示词', text: '文本素材' };
-  const roleCaptions = {
-    task: '任务说明内容（描述目标与输出要求）',
-    prompt: '提示词内容（角色设定、风格规范或约束）',
-    text: '输入文本内容（资料、代码或原始文档）'
-  };
-
-  function updateInputCharCount() {
-    $('input-char-count').textContent = $('input-content').value.length + ' 字';
-  }
-
-  function openInputDialog(role = 'task', point = { x: 0, y: 0 }, existing = null) {
-    inputDraft = { point, existing };
-    const effectiveRole = M.inputRoles.includes(existing?.inputRole || role) ? (existing?.inputRole || role) : 'task';
-    $('input-dialog-title').textContent = existing ? '编辑输入节点' : '新建输入节点';
-    $('input-role').value = effectiveRole;
-    $('input-caption').textContent = roleCaptions[effectiveRole];
-    $('input-name').value = existing?.name || roleDefaultTitles[effectiveRole];
-    $('input-content').value = existing?.content || '';
-    updateInputCharCount();
-    $('input-dialog').showModal();
-    $('input-name').focus();
-    $('input-name').select();
-  }
-
-  $('input-role').onchange = () => {
-    const r = $('input-role').value;
-    $('input-caption').textContent = roleCaptions[r] || '输入内容';
-    if (!inputDraft?.existing && Object.values(roleDefaultTitles).includes($('input-name').value.trim())) {
-      $('input-name').value = roleDefaultTitles[r];
-    }
-  };
-  $('input-content').oninput = updateInputCharCount;
-  $('input-cancel').onclick = () => $('input-dialog').close();
-  $('input-import-file').onclick = () => run(async () => {
-    const imported = await call(window.studio.importText({}));
-    if (!imported) return;
-    $('input-content').value = imported.content;
-    if (!$('input-name').value.trim() || Object.values(roleDefaultTitles).includes($('input-name').value.trim())) {
-      $('input-name').value = imported.name;
-    }
-    updateInputCharCount();
-    toast('已导入文本文件：' + imported.fileName);
-  });
-  $('input-import-project').onclick = () => run(async () => {
-    const imported = await call(window.studio.importProject({}));
-    if (!imported) return;
-    $('input-role').value = 'text';
-    $('input-caption').textContent = roleCaptions.text;
-    $('input-content').value = imported.content;
-    if (!$('input-name').value.trim() || Object.values(roleDefaultTitles).includes($('input-name').value.trim())) {
-      $('input-name').value = (imported.name + ' · 工程源码').slice(0, 100);
-    }
-    updateInputCharCount();
-    toast('已导入工程源码：' + imported.includedCount + '/' + imported.fileCount + ' 个文件正文');
-  });
-
-  $('input-form').onsubmit = e => {
-    e.preventDefault();
-    if (!inputDraft || busy) return;
-    const name = $('input-name').value.trim();
-    const inputRole = $('input-role').value;
-    const content = $('input-content').value;
-    if (!name) return;
-    run(async () => {
-      const before = snapshot();
-      if (inputDraft.existing) {
-        const target = node(inputDraft.existing.id);
-        target.name = name;
-        target.inputRole = inputRole;
-        target.content = content;
-        // 同步更新连出边的角色端口与标签
-        for (const edge of data.edges) {
-          if (edge.source === target.id && node(edge.target)?.kind === 'ai') {
-            Object.assign(edge, M.flowEdge(target, node(edge.target)));
-          }
-        }
-      } else {
-        const spot = nextFreeSpot(inputDraft.point);
-        const colorMap = { task: 'orange', prompt: 'blue', text: 'green' };
-        const created = { id: uuid(), kind: 'input', inputRole, name, content, parentId: null, x: spot.x, y: spot.y, color: colorMap[inputRole] || 'green' };
-        data.nodes.push(created);
-        choose(created.id);
-      }
-      await persist(before);
-      $('input-dialog').close();
-      if (!inputDraft.existing) fit();
+    const name = $('wb-node-name').value.trim();
+    if (!name) throw new Error(t('toast.nodeNameRequired'));
+    const config = M.validateAiConfig({
+      providerId: $('wb-provider').value || providersCache[0]?.id || 'openai',
+      model: $('wb-model').value.trim(),
+      temperature: parseOptNum($('wb-temperature').value),
+      topP: parseOptNum($('wb-top-p').value),
+      maxTokens: parseOptInt($('wb-max-tokens').value),
+      reasoningEffort: $('wb-reasoning').value,
+      timeoutSeconds: parseOptInt($('wb-timeout').value) ?? 120
     });
-  };
-
-  // ==================== AI 运行生成与手动新建 HTML/Markdown 输出 ====================
-  function connectedOutputFor(aiId, map = data) {
-    const edge = map.edges.find(item => item.source === aiId && item.sourcePort === 'output');
-    const target = edge && map.nodes.find(item => item.id === edge.target);
-    return target?.kind === 'html' || target?.kind === 'markdown' ? target : null;
-  }
-
-  function addFlowEdge(map, sourceId, targetId) {
-    const source = map.nodes.find(n => n.id === sourceId), target = map.nodes.find(n => n.id === targetId);
-    if (source?.kind === 'ai' && (target?.kind === 'html' || target?.kind === 'markdown') && connectedOutputFor(sourceId, map)) {
-      throw new Error('每个 AI 节点只能连接一个输出节点；请先断开原输出。');
-    }
-    const edge = M.flowEdge(source, target);
-    map.edges.push({ id: uuid(), source: sourceId, target: targetId, ...edge });
-  }
-
-  function runAiNode(aiId, outputFormat) {
-    run(async () => {
-      const aiNode = node(aiId);
-      if (!aiNode || aiNode.kind !== 'ai') return;
-      const existingOutput = connectedOutputFor(aiId);
-      const effectiveFormat = existingOutput?.kind === 'markdown' ? 'markdown' : existingOutput?.kind === 'html' ? 'html' : outputFormat;
-      const inputs = connectedInputsFor(aiId).map(n => ({
-        role: n.inputRole,
-        name: n.name,
-        content: n.content
+    const outputFormat = $('wb-output-format').value === 'html' ? 'html' : 'markdown';
+    const markdown = $('md-source').value;
+    const persistedInputs = wbState.inputs
+      .filter(item => item.content.trim().length > 0 || ((item.name || '').trim() && !i18n.isDefaultRoleName(item.name, item.role)))
+      .map(item => ({
+        id: item.id,
+        role: item.role,
+        name: (item.name || '').trim() || i18n.roleLabel(item.role),
+        content: item.content
       }));
-      if (!inputs.length) {
-        throw new Error('请先将至少一个输入节点（任务说明、提示词或文本内容）连接到该 AI 节点。');
-      }
-      const suffix = effectiveFormat === 'markdown' ? ' · Markdown' : ' · HTML 页面';
-      const outName = existingOutput?.name || (aiNode.name + suffix).slice(0, 100);
-      toast('正在调用模型 ' + (aiNode.aiConfig?.model || '') + ' ' + (existingOutput ? '更新' : '生成') + ' ' + (effectiveFormat === 'markdown' ? 'Markdown' : 'HTML') + '…');
-      const generated = await call(window.studio.runAi({
-        name: outName,
-        outputFormat: effectiveFormat,
-        aiConfig: aiNode.aiConfig,
-        inputs,
-        ...(existingOutput?.kind === 'html' ? { targetPageId: existingOutput.pageId } : {})
-      }));
-      const before = snapshot();
-      if (existingOutput) {
-        if (existingOutput.kind === 'markdown') existingOutput.content = generated.content;
-        existingOutput.name = generated.name;
-        await persist(before);
-        choose(existingOutput.id);
-        toast(existingOutput.kind === 'markdown' ? '已更新 Markdown 输出文档' : '已更新已连接的 HTML 页面');
-        return;
-      }
-      const spot = nextFreeSpot({ x: aiNode.x + 280, y: aiNode.y });
-      const outNode = generated.outputFormat === 'html'
-        ? { id: uuid(), kind: 'html', name: generated.name, pageId: generated.pageId, parentId: null, x: spot.x, y: spot.y, color: 'blue' }
-        : { id: uuid(), kind: 'markdown', name: generated.name, content: generated.content, parentId: null, x: spot.x, y: spot.y, color: 'neutral' };
-      data.nodes.push(outNode);
-      addFlowEdge(data, aiNode.id, outNode.id);
-      await persist(before);
-      choose(outNode.id);
-      fit();
-      toast(outputFormat === 'markdown' ? 'Markdown 文档已生成' : 'HTML 页面已生成，右键可在 HTML Editor 中编辑');
+    const ai = M.validateNodeAi({
+      inputs: persistedInputs,
+      config,
+      outputFormat,
+      markdown
     });
+    return {
+      name,
+      color: $('wb-node-color').value,
+      note: $('wb-node-note').value,
+      summary: $('wb-summary').value.trim(),
+      manualHtml: $('wb-html-source').value,
+      ai
+    };
   }
 
-  let manualHtmlSourceId = null, manualHtmlPoint = null;
-  function openManualHtmlDialog(sourceAiNode = null, point = null) {
-    if (sourceAiNode && connectedOutputFor(sourceAiNode.id)) { toast('该 AI 节点已有输出，请直接运行以更新现有输出。'); return; }
-    manualHtmlSourceId = sourceAiNode?.id || null;
-    manualHtmlPoint = point;
-    $('manual-html-name').value = sourceAiNode ? (sourceAiNode.name + ' · HTML 页面').slice(0, 100) : 'HTML 页面';
-    $('manual-html-text').value = '';
-    $('manual-html-dialog').showModal();
-    $('manual-html-name').focus();
-    $('manual-html-name').select();
+  function shouldPersistAiObject(target, ai, hasManualHtml) {
+    if (target.ai || target.pageId || hasManualHtml) return true;
+    return Boolean(
+      ai.inputs.length > 0 ||
+      ai.config.model.trim() ||
+      ai.config.temperature !== null ||
+      ai.config.topP !== null ||
+      ai.config.maxTokens !== null ||
+      ai.config.reasoningEffort ||
+      ai.config.timeoutSeconds !== 120 ||
+      ai.outputFormat === 'html' ||
+      ai.markdown.trim()
+    );
   }
-  $('manual-html-cancel').onclick = () => $('manual-html-dialog').close();
-  $('manual-html-form').onsubmit = e => {
-    e.preventDefault();
-    if (busy) return;
-    const name = $('manual-html-name').value.trim();
-    const html = $('manual-html-text').value;
-    if (!name) return;
-    run(async () => {
-      const pageId = await call(window.studio.createOutput({ name, html }));
-      const before = snapshot();
-      const src = node(manualHtmlSourceId);
-      const spot = nextFreeSpot(src ? { x: src.x + 280, y: src.y } : (manualHtmlPoint || { x: 300, y: 120 }));
-      const outNode = { id: uuid(), kind: 'html', name, pageId, parentId: null, x: spot.x, y: spot.y, color: 'blue' };
-      data.nodes.push(outNode);
-      if (src) addFlowEdge(data, src.id, outNode.id);
-      await persist(before);
-      $('manual-html-dialog').close();
-      choose(outNode.id);
-      fit();
-    });
+
+  async function saveWorkbenchToNode(stateRef, closeAfter = false) {
+    const draft = readWorkbenchForm();
+    const target = node(stateRef.id);
+    if (!target) throw new Error(t('toast.nodeDeleted'));
+    const hasManualHtml = draft.ai.outputFormat === 'html' && draft.manualHtml.trim().length > 0;
+    const nextPageId = hasManualHtml
+      ? await call(window.studio.createOutput({ name: draft.name, html: draft.manualHtml, targetPageId: target.pageId }))
+      : target.pageId;
+    const before = snapshot();
+    target.name = draft.name;
+    target.color = draft.color;
+    target.note = draft.note;
+    if (draft.summary) target.summary = draft.summary;
+    else if (hasManualHtml && !target.summary) target.summary = M.summarizeContent(draft.manualHtml, 'html');
+    else delete target.summary;
+    if (nextPageId) target.pageId = nextPageId;
+    if (shouldPersistAiObject(target, draft.ai, hasManualHtml)) {
+      target.ai = draft.ai;
+    }
+    await persist(before);
+    if (hasManualHtml && wbState === stateRef) {
+      $('wb-html-source').value = '';
+      syncWbOutputFormatUI('html', true);
+    }
+    if (closeAfter && wbState === stateRef && $('workbench-dialog').open) {
+      $('workbench-dialog').close();
+    }
+  }
+
+  document.querySelectorAll('[data-add-subnode]').forEach(btn => {
+    btn.onclick = () => addWbSubnode(btn.dataset.addSubnode);
+  });
+  $('wb-input-name').oninput = syncActiveSubnodeCard;
+  $('wb-input-name').onblur = () => {
+    const item = activeWbSubnode();
+    if (item && !$('wb-input-name').value.trim()) {
+      $('wb-input-name').value = i18n.roleLabel(item.role);
+      syncActiveSubnodeCard();
+    }
   };
-
-  // ==================== Markdown 输出文档（预览 + 编辑 + 导出 .md） ====================
-  let mdTargetId = null, mdSourceAiId = null, mdPoint = null;
-
-  function setMdMode(mode) {
-    $('md-workspace').dataset.mode = mode;
-    document.querySelectorAll('[data-md-mode]').forEach(btn => btn.classList.toggle('active', btn.dataset.mdMode === mode));
-    if (mode !== 'edit') $('md-preview').innerHTML = MD.renderMarkdown($('md-source').value);
-  }
-
-  function openMarkdownDialog(existingNode = null, sourceAiNode = null, point = null) {
-    if (sourceAiNode && connectedOutputFor(sourceAiNode.id)) { toast('该 AI 节点已有输出，请直接运行以更新现有输出。'); return; }
-    mdTargetId = existingNode?.id || null;
-    mdSourceAiId = sourceAiNode?.id || null;
-    mdPoint = point;
-    $('md-name').value = existingNode?.name || (sourceAiNode ? (sourceAiNode.name + ' · Markdown').slice(0, 100) : 'Markdown 文档');
-    $('md-source').value = existingNode?.content || '';
-    setMdMode(existingNode?.content ? 'preview' : 'split');
-    $('markdown-dialog').showModal();
-    (existingNode ? $('md-name') : $('md-source')).focus();
-  }
+  $('wb-input-role').onchange = () => {
+    const item = activeWbSubnode();
+    if (!item) return;
+    const nextRole = $('wb-input-role').value;
+    const curName = $('wb-input-name').value.trim();
+    if (!curName || i18n.isDefaultRoleName(curName, item.role)) {
+      $('wb-input-name').value = i18n.roleLabel(nextRole);
+    }
+    syncActiveSubnodeCard();
+  };
+  $('wb-input-content').oninput = syncActiveSubnodeCard;
+  $('wb-provider').onchange = () => refreshWbModelDropdown($('wb-provider').value, $('wb-model').value.trim());
+  $('wb-model-select').onchange = () => { if ($('wb-model-select').value) $('wb-model').value = $('wb-model-select').value; };
+  $('wb-manage-providers').onclick = () => openProviderSettings($('wb-provider').value);
+  $('wb-refresh-models').onclick = () => run(async () => {
+    const providerId = $('wb-provider').value;
+    const result = await call(window.studio.providersModels({ providerId }));
+    await loadProviders();
+    refreshWbModelDropdown(providerId, $('wb-model').value.trim() || result.models?.[0] || '');
+    if (!$('wb-model').value.trim() && result.models?.[0]) $('wb-model').value = result.models[0];
+    toast(t('toast.modelsRefreshed', { count: result.models.length }));
+  });
+  $('wb-output-format').onchange = () => {
+    const target = wbState && node(wbState.id);
+    syncWbOutputFormatUI($('wb-output-format').value, Boolean(target?.pageId));
+  };
 
   document.querySelectorAll('[data-md-mode]').forEach(btn => {
     btn.onclick = () => setMdMode(btn.dataset.mdMode);
@@ -755,70 +1144,197 @@
     if ($('md-workspace').dataset.mode !== 'edit') {
       $('md-preview').innerHTML = MD.renderMarkdown($('md-source').value);
     }
+    syncWbRunButtonState(wbState?.id);
   };
-  $('md-cancel').onclick = () => $('markdown-dialog').close();
-  $('md-export').onclick = () => run(async () => {
+  $('wb-export-md').onclick = () => run(async () => {
     const res = await call(window.studio.exportMarkdown({
-      name: $('md-name').value.trim() || '文档',
+      name: $('wb-node-name').value.trim() || t('toast.mdFallbackName'),
       content: $('md-source').value
     }));
-    if (res?.exported) toast('已导出 Markdown：' + res.path);
+    if (res?.exported) toast(t('toast.mdExported', { path: res.path }));
   });
-  $('markdown-form').onsubmit = e => {
+
+  $('wb-open-html-editor').onclick = () => {
+    if (!wbState) return;
+    const id = wbState.id;
+    openHtml(id);
+  };
+
+  $('wb-import-file').onclick = () => run(async () => {
+    const imported = await call(window.studio.importText({}));
+    if (!imported || !wbState) return;
+    flushActiveSubnode();
+    const cur = activeWbSubnode();
+    const fileTitle = (imported.fileName || imported.name || t('wb.importedFileDefault')).slice(0, 100);
+    if (cur && !cur.content.trim() && i18n.isDefaultRoleName(cur.name, cur.role)) {
+      cur.role = 'text';
+      cur.name = fileTitle;
+      cur.content = imported.content;
+      populateSubnodeEditor();
+      renderWbSubnodes();
+    } else {
+      addWbSubnode('text', { name: fileTitle, content: imported.content });
+    }
+    toast(t('toast.fileImported', { name: fileTitle }));
+  });
+
+  $('wb-import-project').onclick = () => run(async () => {
+    const imported = await call(window.studio.importProject({}));
+    if (!imported || !wbState) return;
+    flushActiveSubnode();
+    const cur = activeWbSubnode();
+    const projTitle = (t('wb.importedProjectPrefix') + (imported.name || t('wb.importedProjectFallback'))).slice(0, 100);
+    if (cur && !cur.content.trim() && i18n.isDefaultRoleName(cur.name, cur.role)) {
+      cur.role = 'text';
+      cur.name = projTitle;
+      cur.content = imported.content;
+      populateSubnodeEditor();
+      renderWbSubnodes();
+    } else {
+      addWbSubnode('text', { name: projTitle, content: imported.content });
+    }
+    toast(t('toast.projectImported', { included: imported.includedCount, total: imported.fileCount }));
+  });
+
+  $('wb-subnode-canvas').addEventListener('scroll', hideWbSubnodeTooltip, { passive: true });
+  $('wb-cancel').onclick = () => $('workbench-dialog').close();
+  $('workbench-dialog').addEventListener('close', () => {
+    if ($('workbench-dialog').open) return;
+    hideWbSubnodeTooltip();
+    wbState = null;
+    surface.focus();
+  });
+
+  $('workbench-form').onsubmit = e => {
     e.preventDefault();
-    if (busy) return;
-    const name = $('md-name').value.trim();
-    const content = $('md-source').value;
-    if (!name) return;
+    const current = wbState;
+    if (!current || $('wb-save').disabled) return;
+    $('wb-error').textContent = '';
+    $('wb-save').disabled = true;
     run(async () => {
-      const before = snapshot();
-      if (mdTargetId && node(mdTargetId)) {
-        Object.assign(node(mdTargetId), { name, content });
-      } else {
-        const src = node(mdSourceAiId);
-        const spot = nextFreeSpot(src ? { x: src.x + 280, y: src.y } : (mdPoint || { x: 300, y: 120 }));
-        const created = { id: uuid(), kind: 'markdown', name, content, parentId: null, x: spot.x, y: spot.y, color: 'neutral' };
-        data.nodes.push(created);
-        if (src) addFlowEdge(data, src.id, created.id);
-        choose(created.id);
+      if (wbState !== current || !$('workbench-dialog').open) return;
+      await saveWorkbenchToNode(current, true);
+    }, error => {
+      if (wbState === current && $('workbench-dialog').open) {
+        $('wb-error').textContent = t('toast.saveFailedLong', { message: error.message });
       }
-      await persist(before);
-      $('markdown-dialog').close();
-      if (!mdTargetId) fit();
-    });
+      toast(error.message, true);
+    }).finally(() => { if (wbState === current) $('wb-save').disabled = false; });
+  };
+
+  function setNodeWorking(id, working) {
+    if (working) workingAi.add(id); else workingAi.delete(id);
+    const n = node(id);
+    const card = [...nodeLayer.children].find(item => item.dataset.id === id);
+    if (card && n) {
+      card.setAttribute('aria-busy', String(working));
+      const badgeText = badgeTextFor(n);
+      let mark = card.querySelector('.page-mark');
+      if (badgeText) {
+        if (!mark) {
+          mark = document.createElement('span');
+          mark.className = 'page-mark';
+          card.append(mark);
+        }
+        mark.textContent = badgeText;
+      } else if (mark) {
+        mark.remove();
+      }
+    }
+    syncWbRunButtonState(id);
+  }
+
+  async function runNodeAi(id, overrideFormat = null) {
+    if (workingAi.has(id)) return;
+    const target = node(id);
+    if (!target) return;
+    const ai = M.defaultNodeAi(target.ai || { outputFormat: target.pageId ? 'html' : 'markdown' }, providersCache[0]?.id || 'openai');
+    const effectiveFormat = overrideFormat || ai.outputFormat || (target.pageId ? 'html' : 'markdown');
+    const hasInput = M.hasInputContent(ai.inputs);
+    if (!hasInput) {
+      openWorkbench(id, 'task');
+      toast(t('toast.missingInputs'), true);
+      return;
+    }
+
+    setNodeWorking(id, true);
+    const epoch = documentEpoch;
+    const initialMarkdown = ai.markdown;
+    const initialPageId = target.pageId;
+    try {
+      const formatLabel = effectiveFormat === 'html' ? t('wb.formatHtml') : t('wb.formatMarkdown');
+      toast(t('toast.runningAi', { model: ai.config.model || '', name: target.name, format: formatLabel }));
+      const generated = await call(window.studio.runAi({
+        name: target.name,
+        outputFormat: effectiveFormat,
+        aiConfig: ai.config,
+        inputs: ai.inputs,
+        deferOutput: true
+      }));
+      await run(async () => {
+        const cur = node(id);
+        if (epoch !== documentEpoch || !cur || cur.pageId !== initialPageId || (cur.ai?.markdown ?? '') !== initialMarkdown) {
+          toast(t('toast.conflictSkipped'));
+          return;
+        }
+        const before = snapshot();
+        const pageId = generated.outputFormat === 'html'
+          ? await call(window.studio.createOutput({ name: cur.name, html: generated.content, targetPageId: cur.pageId }))
+          : cur.pageId;
+        if (pageId) cur.pageId = pageId;
+        const nextAi = M.defaultNodeAi(cur.ai, ai.config.providerId);
+        nextAi.outputFormat = generated.outputFormat;
+        if (generated.outputFormat === 'markdown') {
+          nextAi.markdown = generated.content;
+        }
+        cur.ai = M.validateNodeAi(nextAi);
+        const summaryText = (generated.summary || M.summarizeContent(generated.content, generated.outputFormat)).slice(0, 500);
+        if (summaryText) cur.summary = summaryText;
+        await persist(before);
+
+        if (wbState?.id === id && $('workbench-dialog').open) {
+          $('wb-summary').value = cur.summary || '';
+          if (generated.outputFormat === 'markdown') {
+            $('md-source').value = cur.ai.markdown;
+            setMdMode('preview');
+          }
+          syncWbOutputFormatUI(generated.outputFormat, Boolean(cur.pageId));
+        }
+        const doneFormat = generated.outputFormat === 'html' ? t('wb.formatHtml') : t('wb.formatMarkdown');
+        toast(t('toast.aiCompleted', { name: cur.name, format: doneFormat }));
+      });
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      setNodeWorking(id, false);
+    }
+  }
+
+  $('wb-run-ai').onclick = () => {
+    const current = wbState;
+    if (!current || workingAi.has(current.id)) return;
+    $('wb-error').textContent = '';
+    run(async () => {
+      await saveWorkbenchToNode(current, false);
+    }, error => {
+      if (wbState === current && $('workbench-dialog').open) {
+        $('wb-error').textContent = t('toast.saveFailedShort', { message: error.message });
+      }
+      toast(error.message, true);
+      throw error;
+    }).then(() => runNodeAi(current.id)).catch(() => {});
   };
 
   function exportMarkdownNode(id) {
     run(async () => {
       const n = node(id);
-      if (!n || n.kind !== 'markdown') return;
-      const res = await call(window.studio.exportMarkdown({ name: n.name, content: n.content }));
-      if (res?.exported) toast('已导出 Markdown：' + res.path);
+      if (!n?.ai?.markdown) return;
+      const res = await call(window.studio.exportMarkdown({ name: n.name, content: n.ai.markdown }));
+      if (res?.exported) toast(t('toast.mdExported', { path: res.path }));
     });
   }
 
-  // ==================== 通用节点操作与菜单 ====================
-  function properties() {
-    const n = one();
-    if (!n) return;
-    if (n.kind === 'ai') { openAiDialog(n, n); return; }
-    if (n.kind === 'input') { openInputDialog(n.inputRole, n, n); return; }
-    if (n.kind === 'markdown') { openMarkdownDialog(n); return; }
-    $('properties').dataset.id = n.id;
-    $('node-name').value = n.name;
-    $('node-color').value = n.color || 'neutral';
-    $('node-note').value = n.note || '';
-    $('properties').showModal();
-    $('node-name').focus();
-  }
-  $('properties-cancel').onclick = () => $('properties').close();
-  $('properties-form').onsubmit = e => {
-    e.preventDefault();
-    const id = $('properties').dataset.id, name = $('node-name').value.trim(), color = $('node-color').value, note = $('node-note').value;
-    if (!name) return;
-    change(() => Object.assign(node(id), { name, color, ...(node(id).kind ? {} : { note }) }));
-    $('properties').close();
-  };
+  // ==================== 通用思维导图操作与菜单 ====================
   function erase() {
     const ids = [...selected], edgeId = selectedEdge;
     change(map => {
@@ -826,6 +1342,7 @@
       else M.remove(map, ids);
     });
   }
+
   function undo(redo = false) {
     run(async () => {
       const from = redo ? future : history, to = redo ? history : future;
@@ -837,14 +1354,16 @@
       to.push(before);
     });
   }
+
   function connect(source, target) {
     if (!source || source === target) return;
     change(map => {
       if (map.edges.some(e => [e.source, e.target].includes(source) && [e.source, e.target].includes(target))) return;
-      addFlowEdge(map, source, target);
+      map.edges.push({ id: uuid(), source, target, label: '' });
     });
   }
-  function beginLink(id) { linkSource = id; surface.classList.add('linking'); toast('点击目标节点建立连线，Esc 取消'); }
+
+  function beginLink(id) { linkSource = id; surface.classList.add('linking'); toast(t('toast.linkingHint')); }
   function cancelLink() { linkSource = null; surface.classList.remove('linking'); drawEdges(); }
 
   function openHtml(id) {
@@ -859,125 +1378,113 @@
         if (page) { const before = snapshot(); node(id).pageId = page.id; await persist(before); }
       }
       await sync();
+      if (wbState?.id === id && $('workbench-dialog').open) {
+        syncWbOutputFormatUI($('wb-output-format').value, Boolean(node(id)?.pageId));
+      }
     });
   }
+
   function exportPages() {
     return run(async () => {
       const value = await call(window.studio.bundleSnapshot(null));
       const rendered = await call(window.studio.renderItems(value.nodes.map(n => ({ id: n.id, project: n.project }))));
       const result = await call(window.studio.bundleExport({ selectedId: null, snapshotHash: value.snapshotHash, pages: rendered.map(n => n.page) }));
-      if (result) toast('HTML 工程包已保存');
+      if (result) toast(t('toast.bundleSaved'));
     });
+  }
+
+  function applyLocaleUI() {
+    i18n.apply(document);
+    document.querySelector('[data-window=maximize]')?.setAttribute('aria-label', t(windowMaximized ? 'win.restore' : 'win.maximize'));
+    if ($('console-rows').childElementCount === 0) {
+      $('console-summary').textContent = t('console.empty');
+    }
+    if ($('provider-dialog').open) {
+      rebuildProviderSelect(currentProviderId || '__new__');
+    }
+    if ($('workbench-dialog').open && wbState) {
+      flushActiveSubnode();
+      for (const item of wbState.inputs) {
+        if (i18n.isDefaultRoleName(item.name, item.role)) item.name = i18n.roleLabel(item.role);
+      }
+      populateSubnodeEditor();
+      renderWbSubnodes();
+      refreshWbProviderDropdown($('wb-provider').value);
+      syncWbOutputFormatUI($('wb-output-format').value, Boolean(node(wbState.id)?.pageId));
+    }
+    render();
+  }
+
+  async function switchLocale(nextLocale, announce = true) {
+    const saved = await call(window.studio.settingsSetLocale(nextLocale));
+    i18n.setLocale(saved.locale);
+    applyLocaleUI();
+    if (announce) toast(t('toast.switchedLocale'));
   }
 
   function menuItems(kind, point = { x: 160, y: 140 }) {
     const n = one(), has = Boolean(n), canDelete = selected.size > 0 || Boolean(selectedEdge);
-    const common = [['撤销', () => undo(), 'Ctrl Z', history.length > 0], ['重做', () => undo(true), 'Ctrl Shift Z', future.length > 0], null, ['删除所选', erase, 'Delete', canDelete]];
+    const common = [[t('menu.undo'), () => undo(), 'Ctrl Z', history.length > 0], [t('menu.redo'), () => undo(true), 'Ctrl Shift Z', future.length > 0], null, [t('menu.deleteSelected'), erase, 'Delete', canDelete]];
     if (kind === 'file') return [
-      ['打开思维导图…', () => run(async () => { const value = await call(window.studio.mindmapImport()); if (!value) return; const before = snapshot(); data = { ...value, revision: data.revision }; await persist(before); fit(); })],
-      ['保存副本…', () => run(async () => { const result = await call(window.studio.mindmapExport(data)); data = result.document; if (result.exported) toast('思维导图已保存'); })], null,
-      ['打开 HTML 页面…', () => run(async () => { await call(window.studio.openEditor({ action: 'file' })); await sync(); fit(); })],
-      ['导入 HTML 工程包…', () => run(async () => { await call(window.studio.bundleImport()); await sync(); fit(); })],
-      ['导出 HTML 工程包…', exportPages]
+      [t('menu.openMindmap'), () => run(async () => { const value = await call(window.studio.mindmapImport()); if (!value) return; const before = snapshot(); data = { ...value, revision: data.revision }; await persist(before); documentEpoch++; fit(); })],
+      [t('menu.saveCopy'), () => run(async () => { const result = await call(window.studio.mindmapExport(data)); data = result.document; if (result.exported) toast(t('toast.mindmapSaved')); })], null,
+      [t('menu.openHtmlFile'), () => run(async () => { await call(window.studio.openEditor({ action: 'file' })); await sync(); fit(); })],
+      [t('menu.importBundle'), () => run(async () => { await call(window.studio.bundleImport()); await sync(); fit(); })],
+      [t('menu.exportBundle'), exportPages]
     ];
-    if (kind === 'edit') return [...common, null, ['全选', () => { selected = new Set(M.visible(data).map(n => n.id)); selection(); }, 'Ctrl A'], ['自动整理', () => change(M.arrange).then(fit)], ['断开父级连接', () => change(() => n.parentId = null), null, has && Boolean(n.parentId)]];
+    if (kind === 'edit') return [...common, null, [t('menu.selectAll'), () => { selected = new Set(M.visible(data).map(n => n.id)); selection(); }, 'Ctrl A'], [t('menu.autoArrange'), () => change(M.arrange).then(fit)], [t('menu.detachParent'), () => change(() => n.parentId = null), null, has && Boolean(n.parentId)]];
     if (kind === 'properties') return [
-      ['节点属性 / 配置…', properties, null, has],
-      ['重命名', () => rename(n.id), 'F2', has],
-      ['折叠 / 展开分支', () => change(() => n.collapsed = !n.collapsed), null, has && !n.kind], null,
-      ['编辑 HTML 页面', () => openHtml(n.id), null, has && Boolean(n.pageId)],
-      ['查看 / 编辑 Markdown…', () => openMarkdownDialog(n), null, has && n.kind === 'markdown']
+      [t('menu.openWorkbench'), () => openWorkbench(n.id), 'Enter', has],
+      [t('menu.rename'), () => rename(n.id), 'F2', has],
+      [t('menu.toggleFold'), () => change(() => n.collapsed = !n.collapsed), null, has], null,
+      [t('menu.editHtml'), () => openHtml(n.id), null, has && Boolean(n.pageId)],
+      [t('menu.exportMd'), () => exportMarkdownNode(n.id), null, has && Boolean(n?.ai?.markdown)]
     ];
-    if (kind === 'view') return [['适应画布', fit, 'Ctrl 0'], ['实际大小', () => setZoom(1), 'Ctrl 1'], ['放大', () => setZoom(zoom * 1.2), 'Ctrl +'], ['缩小', () => setZoom(zoom / 1.2), 'Ctrl −'], null, ['展开全部', () => change(map => map.nodes.forEach(n => n.collapsed = false))], ['重新载入', () => run(sync)], null, ['操作说明', () => toast('输入节点（任务说明/提示词/文本）连入 AI 节点 → 运行生成 HTML 或 Markdown 输出文档')]];
+    if (kind === 'view') return [[t('menu.fit'), fit, 'Ctrl 0'], [t('menu.actualSize'), () => setZoom(1), 'Ctrl 1'], [t('menu.zoomIn'), () => setZoom(zoom * 1.2), 'Ctrl +'], [t('menu.zoomOut'), () => setZoom(zoom / 1.2), 'Ctrl −'], null, [t('menu.expandAll'), () => change(map => map.nodes.forEach(n => n.collapsed = false))], [t('menu.reload'), () => run(sync)], null, [t('menu.guide'), () => toast(t('toast.guide'))]];
     if (kind === 'ai') return [
-      ['模型服务商设置…', () => openProviderSettings()],
+      [t('menu.providerSettings'), () => openProviderSettings()],
       null,
-      ['新建任务说明输入…', () => openInputDialog('task', world(innerWidth * 0.28, innerHeight * 0.4))],
-      ['新建提示词输入…', () => openInputDialog('prompt', world(innerWidth * 0.28, innerHeight * 0.52))],
-      ['新建文本内容输入…', () => openInputDialog('text', world(innerWidth * 0.28, innerHeight * 0.64))],
-      ['新建 AI 节点…', () => openAiDialog(world(innerWidth * 0.52, innerHeight * 0.48))],
-      null,
-      ['新建 HTML 输出节点…', () => openManualHtmlDialog(null, world(innerWidth * 0.76, innerHeight * 0.44))],
-      ['新建 Markdown 输出节点…', () => openMarkdownDialog(null, null, world(innerWidth * 0.76, innerHeight * 0.58))]
+      [t('menu.openSelectedWorkbench'), () => openWorkbench(n.id), null, has],
+      [t('menu.newMindmapNode'), () => create(null, world(innerWidth * 0.45, innerHeight * 0.45))]
+    ];
+    if (kind === 'language') return [
+      [(i18n.locale === 'zh-CN' ? '✓ ' : '') + t('menu.langZh'), () => run(() => switchLocale('zh-CN'))],
+      [(i18n.locale === 'en' ? '✓ ' : '') + t('menu.langEn'), () => run(() => switchLocale('en'))]
     ];
 
-    if (selectedEdge && !has) return [['删除关系连线', erase], null, ...common.slice(0, 2)];
+    if (selectedEdge && !has) return [[t('menu.deleteEdge'), erase], null, ...common.slice(0, 2)];
 
     if (has) {
-      if (n.kind === 'ai') {
-        const existingOutput = connectedOutputFor(n.id);
-        return [
-          ...(existingOutput
-            ? [['运行并更新已连接的 ' + (existingOutput.kind === 'markdown' ? 'Markdown' : 'HTML') + ' 输出', () => runAiNode(n.id, existingOutput.kind)]]
-            : [['运行生成 HTML 页面', () => runAiNode(n.id, 'html')], ['运行生成 Markdown 文档', () => runAiNode(n.id, 'markdown')]]),
-          null,
-          ['配置模型与参数…', () => openAiDialog(n, n)],
-          ['连接到…', () => beginLink(n.id)],
-          null,
-          ['手动新建 HTML 输出…', () => openManualHtmlDialog(n)],
-          ['手动新建 Markdown 输出…', () => openMarkdownDialog(null, n)],
-          null,
-          ['重命名', () => rename(n.id), 'F2'],
-          ['删除所选', erase, 'Delete']
-        ];
-      }
-      if (n.kind === 'input') {
-        return [
-          ['编辑输入内容…', () => openInputDialog(n.inputRole, n, n)],
-          ['连接到…', () => beginLink(n.id)],
-          null,
-          ['重命名', () => rename(n.id), 'F2'],
-          ['删除所选', erase, 'Delete']
-        ];
-      }
-      if (n.kind === 'markdown') {
-        return [
-          ['查看 / 编辑 Markdown…', () => openMarkdownDialog(n)],
-          ['导出 Markdown (.md)…', () => exportMarkdownNode(n.id)],
-          null,
-          ['重命名', () => rename(n.id), 'F2'],
-          ['删除所选', erase, 'Delete']
-        ];
-      }
-      if (n.kind === 'html') {
-        return [
-          ['编辑 HTML 页面', () => openHtml(n.id)],
-          null,
-          ['重命名', () => rename(n.id), 'F2'],
-          ['删除所选', erase, 'Delete']
-        ];
-      }
+      const hasInputs = M.hasInputContent(n.ai?.inputs);
+      const isWorking = workingAi.has(n.id);
       return [
-        ...(n.pageId ? [['编辑 HTML 页面', () => openHtml(n.id)]] : []),
-        ['新建子主题', () => create(n.id, { x: n.x + 260, y: n.y })],
-        ['新建同级主题', () => create(n.parentId, { x: n.x, y: n.y + 100 })],
+        [t('menu.openWorkbench'), () => openWorkbench(n.id), t('menu.dblclick')],
+        ...(isWorking
+          ? [[t('menu.aiWorking'), () => {}, null, false]]
+          : hasInputs
+            ? [[t('menu.runAi'), () => runNodeAi(n.id)]]
+            : []),
+        ...(n.pageId ? [[t('menu.editHtml'), () => openHtml(n.id)]] : [[t('menu.openHtmlEditor'), () => openHtml(n.id)]]),
+        ...(n.ai?.markdown?.trim() ? [[t('menu.exportMd'), () => exportMarkdownNode(n.id)]] : []),
         null,
-        ['重命名', () => rename(n.id), 'F2'],
-        ['节点属性…', properties],
-        ['连接到…', () => beginLink(n.id)],
-        ['折叠 / 展开分支', () => change(() => n.collapsed = !n.collapsed)],
-        ['断开父级连接', () => change(() => n.parentId = null), null, Boolean(n.parentId)],
+        [t('menu.newSubtopic'), () => create(n.id, { x: n.x + (nodeMeta(n).side === 'left' ? -286 : 286), y: n.y })],
+        [t('menu.newSibling'), () => create(n.parentId, { x: n.x, y: n.y + 84 })],
+        [t('menu.connectTo'), () => beginLink(n.id)],
+        [t('menu.toggleFold'), () => change(() => n.collapsed = !n.collapsed)],
+        [t('menu.detachParent'), () => change(() => n.parentId = null), null, Boolean(n.parentId)],
         null,
-        ...(!n.pageId ? [['打开 HTML 编辑器', () => openHtml(n.id)]] : []),
-        ['删除所选', erase, 'Delete']
+        [t('menu.rename'), () => rename(n.id), 'F2'],
+        [t('menu.deleteSelected'), erase, 'Delete']
       ];
     }
 
     return [
-      ['新建主题', () => create(null, point)],
+      [t('menu.newTopic'), () => create(null, point)],
       null,
-      ['新建输入节点（任务说明）…', () => openInputDialog('task', point)],
-      ['新建输入节点（提示词）…', () => openInputDialog('prompt', point)],
-      ['新建输入节点（文本内容）…', () => openInputDialog('text', point)],
-      ['新建 AI 节点…', () => openAiDialog(point)],
-      null,
-      ['新建 HTML 输出节点…', () => openManualHtmlDialog(null, point)],
-      ['新建 Markdown 输出节点…', () => openMarkdownDialog(null, null, point)],
-      null,
-      ['模型服务商设置…', () => openProviderSettings()],
+      [t('menu.providerSettings'), () => openProviderSettings()],
       null,
       ...common,
-      ['适应画布', fit, 'Ctrl 0']
+      [t('menu.fit'), fit, 'Ctrl 0']
     ];
   }
 
@@ -989,29 +1496,62 @@
     showMenu(menuItems(button.dataset.menu), r.left, r.bottom + 4);
     button.setAttribute('aria-expanded', 'true');
   });
-  document.addEventListener('pointerdown', e => { if (!e.target.closest('#menu,[data-menu]')) closeMenu(); });
+  document.addEventListener('pointerdown', e => { if (!e.target.closest('#menu,[data-menu]')) closeMenu(); }, true);
+
+  function openCanvasContext(e) {
+    const id = e.target.closest('.topic')?.dataset.id, edge = e.target.closest('[data-edge]')?.dataset.edge;
+    const x = e.clientX, y = e.clientY, point = world(x, y), epoch = documentEpoch;
+    const wasEditing = Boolean(editing);
+    if (wasEditing) nodeLayer.querySelector('.rename')?.blur();
+    function showTarget() {
+      if (document.querySelector('dialog[open]') || epoch !== documentEpoch || (id && !node(id)) || (edge && !data.edges.some(item => item.id === edge))) { closeMenu(); return; }
+      if (id) { if (!selected.has(id)) choose(id); }
+      else if (edge) { selected.clear(); selectedEdge = edge; selection(); }
+      else choose(null);
+      showMenu(menuItems('context', point), x, y);
+    }
+    if (!busy && !wasEditing) { showTarget(); return; }
+    showMenu([[t('menu.busyCanvas'), null, null, false]], x, y);
+    const placeholder = menu.firstChild;
+    queue.then(() => { if (!menu.hidden && menu.firstChild === placeholder) showTarget(); });
+  }
+
+  let secondaryPress = null;
+  surface.addEventListener('pointerdown', e => {
+    secondaryPress = null;
+    if (e.target.closest('input,textarea')) return;
+    if (e.button === 2 || (e.button === 0 && e.ctrlKey && /Mac/.test(navigator.platform))) {
+      e.preventDefault(); e.stopImmediatePropagation();
+      secondaryPress = { x: e.clientX, y: e.clientY };
+      openCanvasContext(e);
+    }
+  }, true);
   surface.addEventListener('contextmenu', e => {
+    if (e.target.closest('input,textarea')) return;
     e.preventDefault();
-    if (busy || editing) return;
-    const card = e.target.closest('.topic'), edge = e.target.closest('[data-edge]');
-    if (card) { if (!selected.has(card.dataset.id)) choose(card.dataset.id); }
-    else if (edge) { selected.clear(); selectedEdge = edge.dataset.edge; selection(); }
-    else choose(null);
-    showMenu(menuItems('context', world(e.clientX, e.clientY)), e.clientX, e.clientY);
+    const samePress = !menu.hidden && secondaryPress?.x === e.clientX && secondaryPress?.y === e.clientY;
+    secondaryPress = null;
+    if (!samePress) openCanvasContext(e);
   });
+  menu.addEventListener('contextmenu', e => e.preventDefault());
   menu.onkeydown = e => {
     const buttons = [...menu.querySelectorAll('button:not(:disabled)')], i = buttons.indexOf(document.activeElement);
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); buttons[(i + (e.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length]?.focus(); }
     if (e.key === 'Escape') { closeMenu(); surface.focus(); }
   };
+
   document.querySelectorAll('[data-window]').forEach(button => button.onclick = () => run(() => call(window.studio.windowAction(button.dataset.window))));
-  window.studio.onWindowState(state => document.querySelector('[data-window=maximize]').setAttribute('aria-label', state.maximized ? '还原窗口' : '最大化'));
+  window.studio.onWindowState(state => {
+    windowMaximized = Boolean(state.maximized);
+    document.querySelector('[data-window=maximize]')?.setAttribute('aria-label', t(windowMaximized ? 'win.restore' : 'win.maximize'));
+  });
   surface.addEventListener('wheel', e => {
     if (editing) return;
     e.preventDefault();
     const r = surface.getBoundingClientRect();
     setZoom(zoom * Math.exp(-e.deltaY * .0015), e.clientX - r.left, e.clientY - r.top);
   }, { passive: false });
+
   StudioSelection.install({
     surface,
     active: () => !busy && !editing && !gesture && !linkSource && !document.querySelector('dialog[open]'),
@@ -1019,11 +1559,13 @@
     selected: () => [...selected],
     candidates: () => [...nodeLayer.children].map(c => ({ item: c.dataset.id, rect: c.getBoundingClientRect() })),
     select: ids => { selected = new Set(ids); selectedEdge = null; selection(); },
-    click: () => choose(null),
+    click: () => { closeMenu(); choose(null); },
     escape: () => { closeMenu(); choose(null); },
     pan: { start: () => ({ tx, ty }), move: (dx, dy, start) => { tx = start.tx + dx; ty = start.ty + dy; transform(); } }
   });
+
   surface.addEventListener('pointerdown', e => {
+    hideNodeTooltip();
     if (busy || editing || e.button !== 0 || space) return;
     const card = e.target.closest('.topic');
     if (!card || e.target.closest('.fold')) return;
@@ -1031,8 +1573,11 @@
     surface.focus();
     const id = card.dataset.id;
     if (linkSource) { const source = linkSource; cancelLink(); connect(source, id); return; }
-    if (e.target.closest('.port')) { gesture = { type: 'link', id, startX: e.clientX, startY: e.clientY }; surface.classList.add('linking'); surface.setPointerCapture(e.pointerId); }
-    else {
+    if (e.target.closest('.port')) {
+      gesture = { type: 'link', id, startX: e.clientX, startY: e.clientY };
+      surface.classList.add('linking');
+      surface.setPointerCapture(e.pointerId);
+    } else {
       if (e.ctrlKey || e.metaKey || e.shiftKey) { choose(id, true); return; }
       if (!selected.has(id)) choose(id);
       const moving = new Set();
@@ -1040,13 +1585,16 @@
       gesture = { type: 'move', id, before: snapshot(), moving, startX: e.clientX, startY: e.clientY, moved: false };
     }
   });
+
   surface.addEventListener('pointermove', e => {
     if (!gesture) return;
     const p = world(e.clientX, e.clientY);
     if (gesture.type === 'link') {
       drawEdges();
       const n = node(gesture.id);
-      svg.append(svgElement('path', { class: 'ghost-line', d: 'M ' + (n.x + 184) + ' ' + (n.y + height(n.id) / 2) + ' L ' + p.x + ' ' + p.y }));
+      const h = height(n.id);
+      const srcRect = { x: n.x, y: n.y, right: n.x + 184, bottom: n.y + h, cy: Math.round(n.y + h / 2) };
+      svg.append(svgElement('path', { class: 'ghost-line', d: R.routeGhostLine(srcRect, p) }));
       return;
     }
     const dx = (e.clientX - gesture.startX) / zoom, dy = (e.clientY - gesture.startY) / zoom;
@@ -1061,11 +1609,11 @@
         if (el) { el.style.left = n.x + 'px'; el.style.top = n.y + 'px'; }
       }
     }
-    const movingFlow = [...gesture.moving].some(mid => Boolean(node(mid)?.kind));
-    gesture.target = movingFlow ? null : M.visible(data).find(n => !n.kind && !gesture.moving.has(n.id) && p.x >= n.x && p.x <= n.x + 184 && p.y >= n.y && p.y <= n.y + height(n.id))?.id;
+    gesture.target = M.visible(data).find(n => !gesture.moving.has(n.id) && p.x >= n.x && p.x <= n.x + 184 && p.y >= n.y && p.y <= n.y + height(n.id))?.id;
     for (const el of nodeLayer.children) el.classList.toggle('drop-target', el.dataset.id === gesture.target);
     drawEdges();
   });
+
   surface.addEventListener('pointerup', e => {
     if (!gesture) return;
     const g = gesture;
@@ -1082,10 +1630,11 @@
         const parent = node(g.target);
         parent.collapsed = false;
         const roots = [...selected].filter(id => ![...selected].some(other => other !== id && M.descendants(data, other).has(id)));
+        const parentSide = nodeMeta(parent).side === 'left' ? -1 : 1;
         for (const id of roots) {
-          const n = node(id), branch = M.descendants(data, id), x = parent.x + 260;
+          const n = node(id), branch = M.descendants(data, id), x = parent.x + parentSide * 286;
           let y = parent.y;
-          while (data.nodes.some(k => !branch.has(k.id) && Math.abs(k.x - x) < 190 && Math.abs(k.y - y) < 70)) y += 100;
+          while (data.nodes.some(k => !branch.has(k.id) && Math.abs(k.x - x) < 190 && Math.abs(k.y - y) < 58)) y += 76;
           const dx = x - n.x, dy = y - n.y;
           n.parentId = parent.id;
           for (const child of data.nodes) if (branch.has(child.id)) { child.x += dx; child.y += dy; }
@@ -1097,10 +1646,12 @@
     if (g.type === 'move' && !g.moved) choose(g.id);
     finishInteraction();
   });
+
   function cancelGesture() { if (!gesture) return; if (gesture.before) data = gesture.before; gesture = null; surface.classList.remove('linking'); render(); finishInteraction(); }
   surface.addEventListener('pointercancel', cancelGesture);
   surface.addEventListener('lostpointercapture', cancelGesture);
-  window.addEventListener('blur', () => { space = false; cancelGesture(); });
+  window.addEventListener('blur', () => { space = false; hideNodeTooltip(); hideWbSubnodeTooltip(); cancelGesture(); });
+
   document.addEventListener('keydown', e => {
     if (e.target.closest('input,textarea,select') || document.querySelector('dialog[open]')) return;
     if (e.code === 'Space') space = true;
@@ -1113,21 +1664,24 @@
     else if (mod && e.key === '0') { e.preventDefault(); fit(); }
     else if (mod && e.key === '1') { e.preventDefault(); setZoom(1); }
     else if (mod && ['+', '=', '-'].includes(e.key)) { e.preventDefault(); setZoom(zoom * (e.key === '-' ? 1 / 1.2 : 1.2)); }
-    else if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); run(() => toast('已自动保存')); }
+    else if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); run(() => toast(t('toast.autoSaved'))); }
     else if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); erase(); }
     else if (e.key === 'F2' && one()) { e.preventDefault(); rename(one().id); }
     else if (e.key === 'Enter' && one()) {
       e.preventDefault();
-      const cur = one();
-      if (cur.kind === 'markdown') openMarkdownDialog(cur);
-      else if (cur.pageId) openHtml(cur.id);
-      else rename(cur.id);
+      openWorkbench(one().id);
     }
   });
   document.addEventListener('keyup', e => { if (e.code === 'Space') space = false; });
   window.studio.onKanbanChanged(requestRefresh);
-  window.studio.onKanbanOffline(() => toast('HUB 已断开；思维导图仍可编辑，HTML 编辑器需重新连接。', true));
+  window.studio.onKanbanOffline(() => toast(t('toast.hubOffline'), true));
   window.studio.onKanbanMenu?.(action => {
+    if (typeof action === 'string' && action.startsWith('locale:')) {
+      i18n.setLocale(action.slice('locale:'.length));
+      applyLocaleUI();
+      toast(t('toast.switchedLocale'));
+      return;
+    }
     const field = document.activeElement?.closest?.('input,textarea');
     if (field) {
       if (action === 'select-all') field.select();
@@ -1140,6 +1694,14 @@
     else if (action === 'redo') undo(true);
     else if (action === 'select-all') { selected = new Set(M.visible(data).map(n => n.id)); selection(); }
   });
-  window.kanban = { state: () => M.clone(data), idle: () => queue, fit };
-  run(async () => { await sync(); fit(); document.body.dataset.ready = 'true'; await call(window.studio.kanbanReady()); });
+  window.kanban = { state: () => M.clone(data), idle: () => queue, fit, locale: () => i18n.locale };
+  run(async () => {
+    const uiCfg = await call(window.studio.settingsGet()).catch(() => ({ locale: 'zh-CN' }));
+    i18n.setLocale(uiCfg?.locale || 'zh-CN');
+    applyLocaleUI();
+    await sync();
+    fit();
+    document.body.dataset.ready = 'true';
+    call(window.studio.kanbanReady()).catch(error => toast(error.message, true));
+  });
 })();

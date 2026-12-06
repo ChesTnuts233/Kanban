@@ -9,219 +9,238 @@
 </head>
 <body data-tool="kanban">
   <header id="titlebar">
-    <nav aria-label="主菜单">
-      <button data-menu="file" aria-haspopup="menu" aria-expanded="false">文件</button>
-      <button data-menu="edit" aria-haspopup="menu" aria-expanded="false">操作</button>
-      <button data-menu="properties" aria-haspopup="menu" aria-expanded="false">属性</button>
-      <button data-menu="view" aria-haspopup="menu" aria-expanded="false">视图</button>
-      <button data-menu="ai" aria-haspopup="menu" aria-expanded="false">模型服务</button>
+    <nav aria-label="主菜单" data-i18n-aria="nav.mainAria">
+      <button data-menu="file" aria-haspopup="menu" aria-expanded="false" data-i18n="nav.file">文件</button>
+      <button data-menu="edit" aria-haspopup="menu" aria-expanded="false" data-i18n="nav.edit">操作</button>
+      <button data-menu="properties" aria-haspopup="menu" aria-expanded="false" data-i18n="nav.properties">属性</button>
+      <button data-menu="view" aria-haspopup="menu" aria-expanded="false" data-i18n="nav.view">视图</button>
+      <button data-menu="ai" aria-haspopup="menu" aria-expanded="false" data-i18n="nav.ai">模型服务</button>
+      <button data-menu="language" aria-haspopup="menu" aria-expanded="false" data-i18n="nav.language">语言</button>
     </nav>
     <div class="window-title">Kanban</div>
     <div class="window-controls">
-      <button data-window="minimize" aria-label="最小化"><svg viewBox="0 0 12 12"><path d="M1 6h10"/></svg></button>
+      <button data-window="minimize" aria-label="最小化" data-i18n-aria="win.minimize"><svg viewBox="0 0 12 12"><path d="M1 6h10"/></svg></button>
       <button data-window="maximize" aria-label="最大化"><svg viewBox="0 0 12 12"><path d="M2 2h8v8H2z"/></svg></button>
-      <button data-window="close" aria-label="关闭"><svg viewBox="0 0 12 12"><path d="m2 2 8 8m0-8-8 8"/></svg></button>
+      <button data-window="close" aria-label="关闭" data-i18n-aria="win.close"><svg viewBox="0 0 12 12"><path d="m2 2 8 8m0-8-8 8"/></svg></button>
     </div>
   </header>
 
-  <main id="map" tabindex="0" aria-label="思维导图与 AI 节点画布；右键创建节点，空格拖动平移">
-    <div id="board"><svg id="edges" aria-label="节点连线"></svg><div id="nodes"></div></div>
-    <div id="empty" aria-hidden="true"><span>从一个想法开始</span><small>右键新建主题、输入、AI 或输出节点</small></div>
+  <main id="map" tabindex="0" aria-label="思维导图画布；右键新建主题或连线，双击节点打开内嵌 AI 输入与输出工作台，空格拖动平移" data-i18n-aria="canvas.aria">
+    <div id="board"><svg id="edges" aria-label="节点连线" data-i18n-aria="canvas.edgesAria"></svg><div id="nodes"></div></div>
+    <div id="empty" aria-hidden="true"><span data-i18n="canvas.emptyTitle">从一个想法开始</span><small data-i18n="canvas.emptyHint">右键新建思维导图节点，双击节点打开内嵌 AI 输入与输出</small></div>
   </main>
+  <footer id="console-bar" aria-label="运行日志" data-i18n-aria="console.aria">
+    <div class="console-toolbar"><button id="console-toggle" aria-expanded="false" aria-controls="console-rows">Console ▴</button><span id="console-summary">暂无日志</span><button id="console-clear" title="清空本窗口日志" data-i18n="console.clear" data-i18n-title="console.clearTitle">清空</button></div>
+    <div id="console-rows" role="log" aria-label="本窗口最近 300 条日志" data-i18n-aria="console.rowsAria" tabindex="0" hidden></div>
+  </footer>
 
   <div id="menu" role="menu" hidden></div>
   <div id="toast" role="status" hidden></div>
+  <div id="node-tooltip" class="hover-popover" role="tooltip" hidden></div>
 
   <dialog id="provider-dialog" class="wide-dialog">
     <form id="provider-form">
       <div class="dialog-header-row">
-        <h2>模型服务商设置</h2>
-        <button type="button" id="provider-delete" class="ghost-btn danger-btn">删除此服务商</button>
+        <h2 data-i18n="provider.title">模型服务商设置</h2>
+        <button type="button" id="provider-delete" class="ghost-btn danger-btn" data-i18n="provider.delete">删除此服务商</button>
       </div>
-      <label>选择或新增服务商
+      <label><span data-i18n="provider.selectLabel">选择或新增服务商</span>
         <select id="provider-select"></select>
       </label>
       <div class="field-grid">
-        <label>服务商名称
-          <input id="provider-name" maxlength="80" required placeholder="例如：OpenAI / Sub2API">
+        <label><span data-i18n="provider.nameLabel">服务商名称</span>
+          <input id="provider-name" maxlength="80" required placeholder="例如：OpenAI / Sub2API" data-i18n-placeholder="provider.namePlaceholder">
         </label>
-        <label>接口协议
+        <label><span data-i18n="provider.protocolLabel">接口协议</span>
           <select id="provider-protocol">
-            <option value="sub2api">Sub2API (Responses / 聚合网关)</option>
-            <option value="openai">OpenAI 兼容 (Chat Completions)</option>
-            <option value="anthropic">Anthropic (Messages API)</option>
+            <option value="sub2api" data-i18n="provider.protoSub2api">Sub2API (Responses / 聚合网关)</option>
+            <option value="openai" data-i18n="provider.protoOpenai">OpenAI 兼容 (Chat Completions)</option>
+            <option value="anthropic" data-i18n="provider.protoAnthropic">Anthropic (Messages API)</option>
           </select>
         </label>
       </div>
-      <label>接口地址 (Base URL)
+      <label><span data-i18n="provider.baseUrlLabel">接口地址 (Base URL)</span>
         <input id="provider-base-url" required placeholder="https://api.openai.com/v1">
       </label>
-      <label>API Key（本机加密存储，不会写入导图文件）
+      <label><span data-i18n="provider.apiKeyLabel">API Key（本机加密存储，不会写入导图文件）</span>
         <div class="inline-row">
           <input id="provider-api-key" type="password" autocomplete="off" placeholder="填写 API Key">
-          <button type="button" id="provider-clear-key" class="ghost-btn">清空密钥</button>
+          <button type="button" id="provider-clear-key" class="ghost-btn" data-i18n="provider.clearKey">清空密钥</button>
         </div>
       </label>
       <div class="models-fetch-box">
         <div class="inline-row between">
-          <span id="provider-models-status" class="muted-note">尚未拉取模型列表</span>
-          <button type="button" id="provider-fetch-models" class="ghost-btn">获取模型列表</button>
+          <span id="provider-models-status" class="muted-note" data-i18n="provider.modelsIdle">尚未拉取模型列表</span>
+          <button type="button" id="provider-fetch-models" class="ghost-btn" data-i18n="provider.fetchModels">获取模型列表</button>
         </div>
         <div id="provider-models-preview" class="model-chips"></div>
       </div>
       <div class="dialog-actions">
-        <button type="button" id="provider-cancel">关闭</button>
-        <button type="submit" class="primary">保存服务商</button>
+        <button type="button" id="provider-cancel" data-i18n="provider.close">关闭</button>
+        <button type="submit" class="primary" data-i18n="provider.save">保存服务商</button>
       </div>
     </form>
   </dialog>
 
-  <dialog id="ai-dialog" class="wide-dialog">
-    <form id="ai-form">
-      <div class="dialog-header-row">
-        <h2 id="ai-dialog-title">AI 节点配置</h2>
-        <button type="button" id="ai-manage-providers" class="ghost-btn">管理服务商…</button>
-      </div>
-      <p id="ai-connected-summary" class="muted-banner"></p>
-      <label>节点名称
-        <input id="ai-node-name" required maxlength="100" placeholder="例如：网页生成模型">
-      </label>
-      <div class="field-grid">
-        <label>模型提供商
-          <select id="ai-provider" required></select>
-        </label>
-        <label>已拉取模型快速选择
-          <div class="inline-row">
-            <select id="ai-model-select"><option value="">-- 手动填写或点击刷新 --</option></select>
-            <button type="button" id="ai-refresh-models" class="ghost-btn">刷新</button>
-          </div>
-        </label>
-      </div>
-      <label>选择的模型 ID
-        <input id="ai-model" maxlength="200" placeholder="选择上方列表或直接输入模型名，例如 gpt-4o / claude-sonnet-4-5">
-      </label>
-      <fieldset class="param-fieldset">
-        <legend>模型相关参数</legend>
-        <div class="field-grid">
-          <label>Temperature (0 – 2)
-            <input id="ai-temperature" type="number" min="0" max="2" step="any" placeholder="默认（由模型决定）">
-          </label>
-          <label>Top P (0 – 1)
-            <input id="ai-top-p" type="number" min="0.001" max="1" step="any" placeholder="默认（由模型决定）">
-          </label>
-          <label>最大输出 Tokens
-            <input id="ai-max-tokens" type="number" min="1" max="200000" step="1" placeholder="默认">
-          </label>
-          <label>推理强度 (Reasoning Effort)
-            <select id="ai-reasoning">
-              <option value="">默认</option>
-              <option value="minimal">minimal（最少）</option>
-              <option value="low">low（轻量）</option>
-              <option value="medium">medium（均衡）</option>
-              <option value="high">high（深度）</option>
-              <option value="xhigh">xhigh（更深）</option>
-              <option value="max">max（最大）</option>
-              <option value="ultra">ultra（超高）</option>
-            </select>
-          </label>
-          <label>请求超时 (秒)
-            <input id="ai-timeout" type="number" min="10" max="600" step="1" value="120" required>
-          </label>
-        </div>
-      </fieldset>
-      <div class="dialog-actions">
-        <button type="button" id="ai-cancel">取消</button>
-        <button type="submit" class="primary">保存模型配置</button>
-      </div>
-    </form>
-  </dialog>
-
-  <dialog id="input-dialog" class="wide-dialog">
-    <form id="input-form">
-      <div class="dialog-header-row">
-        <h2 id="input-dialog-title">新建输入节点</h2>
-        <div class="inline-row">
-          <button type="button" id="input-import-file" class="ghost-btn">从文件导入文本…</button>
-          <button type="button" id="input-import-project" class="ghost-btn">从工程目录导入源码…</button>
-        </div>
-      </div>
-      <div class="field-grid">
-        <label>输入角色
-          <select id="input-role">
-            <option value="task">任务说明</option>
-            <option value="prompt">提示词 (Prompt)</option>
-            <option value="text">文本内容 / 素材</option>
+  <dialog id="workbench-dialog" class="workbench-modal">
+    <form id="workbench-form">
+      <div class="wb-header">
+        <div class="wb-title-group">
+          <input id="wb-node-name" class="wb-title-input" required maxlength="100" aria-label="节点名称" placeholder="思维导图节点标题" data-i18n-aria="wb.nodeNameAria" data-i18n-placeholder="wb.nodeNamePlaceholder">
+          <select id="wb-node-color" aria-label="节点颜色" data-i18n-aria="wb.colorAria">
+            <option value="neutral" data-i18n="wb.colorNeutral">默认配色</option>
+            <option value="blue" data-i18n="wb.colorBlue">蓝色</option>
+            <option value="green" data-i18n="wb.colorGreen">绿色</option>
+            <option value="orange" data-i18n="wb.colorOrange">橙色</option>
+            <option value="purple" data-i18n="wb.colorPurple">紫色</option>
           </select>
-        </label>
-        <label>节点名称
-          <input id="input-name" required maxlength="100" placeholder="例如：页面结构要求">
-        </label>
-      </div>
-      <label>
-        <span class="inline-row between">
-          <span id="input-caption">输入内容</span>
-          <small id="input-char-count" class="muted-note">0 字</small>
-        </span>
-        <textarea id="input-content" rows="9" maxlength="200000" placeholder="填写任务说明、系统提示词，或显式导入需要交给 AI 处理的文件/工程源码"></textarea>
-      </label>
-      <div class="dialog-actions">
-        <button type="button" id="input-cancel">取消</button>
-        <button type="submit" class="primary">保存输入</button>
-      </div>
-    </form>
-  </dialog>
-
-  <dialog id="manual-html-dialog">
-    <form id="manual-html-form">
-      <h2>手动新建 HTML 输出</h2>
-      <label>页面名称
-        <input id="manual-html-name" required maxlength="100">
-      </label>
-      <label>HTML 正文（自动净化脚本并保存为 HTML 工程）
-        <textarea id="manual-html-text" rows="8" maxlength="1000000" placeholder="<h1>标题</h1><p>正文内容</p>"></textarea>
-      </label>
-      <div class="dialog-actions">
-        <button type="button" id="manual-html-cancel">取消</button>
-        <button type="submit" class="primary">保存 HTML 页面</button>
-      </div>
-    </form>
-  </dialog>
-
-  <dialog id="markdown-dialog" class="markdown-modal">
-    <form id="markdown-form">
-      <div class="dialog-header-row">
-        <input id="md-name" class="md-title-input" required maxlength="100" aria-label="Markdown 文档标题">
-        <div class="segmented" role="tablist" aria-label="Markdown 视图模式">
-          <button type="button" data-md-mode="preview" class="active">预览</button>
-          <button type="button" data-md-mode="split">对照</button>
-          <button type="button" data-md-mode="edit">源码</button>
+          <span id="wb-busy-badge" class="wb-busy-badge" hidden data-i18n="wb.busy">工作中…</span>
         </div>
-      </div>
-      <div id="md-workspace" data-mode="preview">
-        <article id="md-preview" class="md-rendered" aria-label="Markdown 渲染预览"></article>
-        <textarea id="md-source" rows="16" maxlength="500000" aria-label="Markdown 源码" placeholder="# 标题&#10;&#10;在此编写 Markdown 内容…"></textarea>
-      </div>
-      <div class="dialog-actions between">
-        <button type="button" id="md-export" class="ghost-btn">导出 .md 文件…</button>
         <div class="inline-row">
-          <button type="button" id="md-cancel">关闭</button>
-          <button type="submit" class="primary">保存文档</button>
+          <button type="button" id="wb-manage-providers" class="ghost-btn" data-i18n="wb.manageProviders">管理服务商…</button>
+          <button type="button" id="wb-cancel" data-i18n="wb.close">关闭</button>
+          <button type="submit" id="wb-save" class="primary" data-i18n="wb.save">保存节点</button>
         </div>
       </div>
+
+      <div id="wb-error" class="wb-error" role="alert"></div>
+
+      <div class="wb-stages">
+        <!-- 第一段：AI 输入子节点 -->
+        <section class="wb-col wb-col-inputs" aria-label="输入子节点配置" data-i18n-aria="wb.stage1Aria">
+          <div class="wb-stage-head">
+            <span class="wb-step-tag" data-i18n="wb.stage1Title">1 · 输入子节点</span>
+            <span id="wb-subnode-summary" class="muted-note">0 个子节点</span>
+          </div>
+          <div class="wb-subnode-actions" role="toolbar" aria-label="新建或导入输入子节点" data-i18n-aria="wb.actionsAria">
+            <button type="button" data-add-subnode="task" class="ghost-btn" data-i18n="wb.addTask">+ 任务说明</button>
+            <button type="button" data-add-subnode="prompt" class="ghost-btn" data-i18n="wb.addPrompt">+ 提示词</button>
+            <button type="button" data-add-subnode="text" class="ghost-btn" data-i18n="wb.addText">+ 文本</button>
+            <button type="button" id="wb-import-file" class="ghost-btn" data-i18n="wb.importFile">导入文件…</button>
+            <button type="button" id="wb-import-project" class="ghost-btn" data-i18n="wb.importProject">导入工程…</button>
+          </div>
+          <div id="wb-subnode-canvas" class="wb-subnode-canvas">
+            <div id="wb-subnode-list" class="wb-subnode-list" role="listbox" aria-label="输入给 AI 的子节点列表" data-i18n-aria="wb.subnodeListAria"></div>
+          </div>
+          <div id="wb-subnode-editor" class="wb-subnode-editor">
+            <div class="wb-subnode-meta">
+              <input id="wb-input-name" maxlength="100" aria-label="输入子节点名称" placeholder="输入子节点名称" data-i18n-aria="wb.subnodeNameAria" data-i18n-placeholder="wb.subnodeNamePlaceholder">
+              <select id="wb-input-role" aria-label="输入子节点类型" data-i18n-aria="wb.subnodeRoleAria">
+                <option value="task" data-i18n="wb.role.task">任务说明</option>
+                <option value="prompt" data-i18n="wb.role.prompt">提示词</option>
+                <option value="text" data-i18n="wb.role.text">文本 / 源码</option>
+              </select>
+              <small id="wb-input-count" class="muted-note">0 字</small>
+            </div>
+            <div id="wb-input-caption" class="muted-note">任务说明：描述生成目标、本地工程目录路径或具体输出要求</div>
+            <textarea id="wb-input-content" class="wb-grow-textarea" rows="7" maxlength="200000" aria-label="输入内容" placeholder="填写该子节点输入给 AI 的内容…" data-i18n-aria="wb.inputAria" data-i18n-placeholder="wb.inputPlaceholder"></textarea>
+          </div>
+          <div id="wb-subnode-empty" class="muted-banner" hidden data-i18n="wb.noSubnodesBanner">暂无输入子节点；点击上方「+ 任务说明 / + 提示词 / + 文本」或导入文件即可创建输入子节点。</div>
+          <details id="wb-note-fold" class="wb-note-fold">
+            <summary data-i18n="wb.noteSummary">导图附加备注（可选）</summary>
+            <textarea id="wb-node-note" rows="2" maxlength="5000" placeholder="仅作为节点附加备注，不发给 AI" data-i18n-placeholder="wb.notePlaceholder"></textarea>
+          </details>
+        </section>
+
+        <!-- 第二段：AI 模型与运行 -->
+        <section class="wb-col wb-col-ai" aria-label="AI 模型参数与运行" data-i18n-aria="wb.stage2Aria">
+          <div class="wb-stage-head">
+            <span class="wb-step-tag" data-i18n="wb.stage2Title">2 · AI 模型与运行</span>
+            <span class="muted-note">OpenCode</span>
+          </div>
+          <label class="wb-compact-label"><span data-i18n="wb.providerLabel">模型提供商</span>
+            <select id="wb-provider"></select>
+          </label>
+          <label class="wb-compact-label"><span data-i18n="wb.quickModelLabel">已拉取模型快速选择</span>
+            <div class="inline-row">
+              <select id="wb-model-select"><option value="">-- 手动填写或刷新 --</option></select>
+              <button type="button" id="wb-refresh-models" class="ghost-btn" data-i18n="wb.refreshModels">刷新</button>
+            </div>
+          </label>
+          <label class="wb-compact-label"><span data-i18n="wb.modelIdLabel">选择的模型 ID</span>
+            <input id="wb-model" maxlength="200" placeholder="例如 gpt-6.2-astra / claude-sonnet-4-6" data-i18n-placeholder="wb.modelIdPlaceholder">
+          </label>
+          <div class="field-grid wb-param-grid">
+            <label><span data-i18n="wb.tempLabel">Temperature (0–2)</span>
+              <input id="wb-temperature" type="number" min="0" max="2" step="any" placeholder="默认" data-i18n-placeholder="wb.paramDefault">
+            </label>
+            <label><span data-i18n="wb.topPLabel">Top P (0–1)</span>
+              <input id="wb-top-p" type="number" min="0.001" max="1" step="any" placeholder="默认" data-i18n-placeholder="wb.paramDefault">
+            </label>
+            <label><span data-i18n="wb.maxTokensLabel">最大输出 Tokens</span>
+              <input id="wb-max-tokens" type="number" min="1" max="200000" step="1" placeholder="默认" data-i18n-placeholder="wb.paramDefault">
+            </label>
+            <label><span data-i18n="wb.reasoningLabel">推理强度</span>
+              <select id="wb-reasoning">
+                <option value="" data-i18n="wb.effortDefault">默认</option>
+                <option value="minimal" data-i18n="wb.effortMinimal">minimal（最少）</option>
+                <option value="low" data-i18n="wb.effortLow">low（轻量）</option>
+                <option value="medium" data-i18n="wb.effortMedium">medium（均衡）</option>
+                <option value="high" data-i18n="wb.effortHigh">high（深度）</option>
+                <option value="xhigh" data-i18n="wb.effortXhigh">xhigh（更深）</option>
+                <option value="max" data-i18n="wb.effortMax">max（最大）</option>
+                <option value="ultra" data-i18n="wb.effortUltra">ultra（超高）</option>
+              </select>
+            </label>
+            <label><span data-i18n="wb.timeoutLabel">请求超时 (秒)</span>
+              <input id="wb-timeout" type="number" min="10" max="600" step="1" value="120" required>
+            </label>
+            <label><span data-i18n="wb.outputFormatLabel">输出格式</span>
+              <select id="wb-output-format">
+                <option value="markdown" data-i18n="wb.formatMarkdown">Markdown 文档</option>
+                <option value="html" data-i18n="wb.formatHtml">HTML 页面</option>
+              </select>
+            </label>
+          </div>
+          <div class="wb-run-box">
+            <p class="muted-note" data-i18n="wb.runHint">根据左侧输入子节点生成右侧文档，并同步生成节点简介（指针悬停在导图节点上时完整显示）。运行期间可关闭窗口继续操作其他节点。</p>
+            <button type="button" id="wb-run-ai" class="primary wb-run-btn">▶ 运行 AI 生成输出与节点简介</button>
+          </div>
+        </section>
+
+        <!-- 第三段：输出与节点简介 -->
+        <section class="wb-col wb-col-out" aria-label="输出内容与节点简介" data-i18n-aria="wb.stage3Aria">
+          <div class="wb-stage-head">
+            <span class="wb-step-tag" data-i18n="wb.stage3Title">3 · 输出与节点简介</span>
+            <div class="inline-row" id="wb-md-controls">
+              <div class="segmented" role="tablist" aria-label="Markdown 视图模式" data-i18n-aria="wb.mdModeAria">
+                <button type="button" data-md-mode="preview" class="active" data-i18n="wb.mdPreview">预览</button>
+                <button type="button" data-md-mode="split" data-i18n="wb.mdSplit">对照</button>
+                <button type="button" data-md-mode="edit" data-i18n="wb.mdEdit">源码</button>
+              </div>
+              <button type="button" id="wb-export-md" class="ghost-btn" data-i18n="wb.exportMdBtn">导出 .md…</button>
+            </div>
+            <div class="inline-row" id="wb-html-controls" hidden>
+              <button type="button" id="wb-open-html-editor" class="ghost-btn" data-i18n="wb.openHtmlBtn">打开 HTML 编辑器</button>
+            </div>
+          </div>
+
+          <label class="wb-compact-label"><span data-i18n="wb.summaryLabel">思维导图节点简介（AI 自动生成，指针悬停节点时显示完整内容）</span>
+            <textarea id="wb-summary" rows="2" maxlength="500" placeholder="生成后自动填入节点简介；节点卡片仅显示标题，指针悬停时完整展示此内容" data-i18n-placeholder="wb.summaryPlaceholder"></textarea>
+          </label>
+
+          <div id="wb-out-markdown" class="wb-out-pane">
+            <div id="md-workspace" data-mode="preview">
+              <article id="md-preview" class="md-rendered" aria-label="Markdown 渲染预览" data-i18n-aria="wb.mdPreviewAria"></article>
+              <textarea id="md-source" rows="12" maxlength="500000" aria-label="Markdown 源码" placeholder="# 标题&#10;&#10;运行 AI 生成或在此直接编写 Markdown 内容…" data-i18n-aria="wb.mdSourceAria" data-i18n-placeholder="wb.mdSourcePlaceholder"></textarea>
+            </div>
+          </div>
+
+          <div id="wb-out-html" class="wb-out-pane" hidden>
+            <div id="wb-html-status" class="muted-banner">尚未生成 HTML 页面工程；点击中间「运行 AI 生成」或在下方填写 HTML 保存即可创建。</div>
+            <label class="wb-compact-label wb-grow-wrap"><span data-i18n="wb.htmlSourceLabel">HTML 源码写入（留空则保持已有关联页面工程不变）</span>
+              <textarea id="wb-html-source" class="wb-grow-textarea" rows="10" maxlength="1000000" placeholder="可由 AI 自动生成并写入页面工程，也可在此粘贴初始 HTML 正文后点右上角「保存节点」" data-i18n-placeholder="wb.htmlSourcePlaceholder"></textarea>
+            </label>
+          </div>
+        </section>
+      </div>
     </form>
+    <div id="wb-subnode-tooltip" class="hover-popover" role="tooltip" hidden></div>
   </dialog>
 
-  <dialog id="properties">
-    <form id="properties-form">
-      <h2>节点属性</h2>
-      <label>名称<input id="node-name" maxlength="100" required></label>
-      <label>颜色<select id="node-color"><option value="neutral">默认</option><option value="blue">蓝色</option><option value="green">绿色</option><option value="orange">橙色</option><option value="purple">紫色</option></select></label>
-      <label>备注<textarea id="node-note" maxlength="5000" rows="5"></textarea></label>
-      <div class="dialog-actions"><button type="button" id="properties-cancel">取消</button><button type="submit" class="primary">保存</button></div>
-    </form>
-  </dialog>
-
+  <script src="i18n.js"></script>
   <script src="mindmap-model.js"></script>
+  <script src="orthogonal-router.js"></script>
   <script src="markdown-view.js"></script>
   <script src="selection.js"></script>
   <script src="kanban-app.js"></script>

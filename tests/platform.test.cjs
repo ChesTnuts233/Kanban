@@ -23,6 +23,15 @@ test('Mac 原生菜单保留文字剪贴板并分发思维导图命令', () => {
   for (const id of ['undo', 'redo', 'select-all']) items.find(item => item.id === id).click();
   assert.deepEqual(sent, ['undo', 'redo', 'select-all']);
   assert.equal(kanbanMenuTemplate('win32', () => {}), null);
+
+  // 多语言支持：默认中文（zh-CN），支持切换英文（en）且两套词条键完全对齐
+  const I18n = require('../renderer/i18n.js');
+  assert.equal(I18n.DEFAULT_LOCALE, 'zh-CN');
+  assert.deepEqual(Object.keys(I18n.messages['zh-CN']).sort(), Object.keys(I18n.messages.en).sort());
+  const enMenus = kanbanMenuTemplate('darwin', action => sent.push(action), 'en');
+  assert.equal(enMenus[1].label, 'Edit');
+  const langSub = enMenus[0].submenu.find(item => Array.isArray(item.submenu))?.submenu || [];
+  assert.equal(langSub.find(i => i.id === 'locale-en')?.checked, true);
 });
 
 test('Mac 图标具有可解析的 ICNS 容器和 1024 像素图层', () => {

@@ -22,62 +22,104 @@ test('独立画布将原工程登记到 HUB，然后用 HUB 返回的 ID 打开�
   );
 });
 
-test('输入（任务说明/提示词/文本）→ AI 节点 → HTML / Markdown 输出约束与旧数据迁移', () => {
-  const taskInput = { id: 'i-task', name: '任务', parentId: null, x: 0, y: 0, kind: 'input', inputRole: 'task', content: '生成概览' };
-  const promptInput = { id: 'i-prompt', name: '提示词', parentId: null, x: 0, y: 100, kind: 'input', inputRole: 'prompt', content: '专业简洁' };
-  const textInput = { id: 'i-text', name: '资料', parentId: null, x: 0, y: 200, kind: 'input', inputRole: 'text', content: '核心指标 99.9%' };
-  const ai = {
-    id: 'a1',
-    name: '生成模型',
-    parentId: null,
-    x: 280,
-    y: 100,
-    kind: 'ai',
-    aiConfig: { providerId: 'openai', model: 'gpt-4o', temperature: 0.4, topP: 0.9, maxTokens: 4096, reasoningEffort: 'medium', timeoutSeconds: 120 }
+test('统一思维导图节点内嵌三段式 AI 结构、任意分支连线与旧版散落节点自动合并迁移', () => {
+  const root = { id: 'root', name: '产品总览', parentId: null, x: 0, y: 0 };
+  const archNode = {
+    id: 'arch',
+    name: '系统结构',
+    parentId: 'root',
+    x: 260,
+    y: 0,
+    summary: '涵盖主进程存储、导图画布与外部 OpenCode Agent 协作链路。',
+    pageId: 'p-arch',
+    ai: {
+      inputs: { task: '整理系统分层', prompt: '保持精炼', text: '模块清单' },
+      config: { providerId: 'sub2api', model: 'gpt-6.2-astra', temperature: 0.3, topP: 0.9, maxTokens: 4096, reasoningEffort: 'medium', timeoutSeconds: 120 },
+      outputFormat: 'html',
+      markdown: ''
+    }
   };
-  const htmlOut = { id: 'h1', name: '网页输出', parentId: null, x: 560, y: 40, kind: 'html', pageId: 'p-1' };
-  const mdOut = { id: 'm1', name: '文档输出', parentId: null, x: 560, y: 160, kind: 'markdown', content: '# 报告\n\n正文' };
-  const plainTopic = { id: 't1', name: '普通主题', parentId: null, x: 560, y: 280 };
+  const specNode = {
+    id: 'spec',
+    name: '接口规范',
+    parentId: 'root',
+    x: 260,
+    y: 120,
+    summary: '定义跨工具 HUB 调用与协议约束。',
+    ai: {
+      inputs: { task: '编写接口文档', prompt: '', text: '' },
+      config: { providerId: 'openai', model: 'gpt-4.1', temperature: null, topP: null, maxTokens: null, reasoningEffort: '', timeoutSeconds: 120 },
+      outputFormat: 'markdown',
+      markdown: '# 接口规范\n\n正文内容'
+    }
+  };
 
-  const edges = [
-    { id: 'e1', source: 'i-task', target: 'a1', ...M.flowEdge(taskInput, ai) },
-    { id: 'e2', source: 'i-prompt', target: 'a1', ...M.flowEdge(promptInput, ai) },
-    { id: 'e3', source: 'i-text', target: 'a1', ...M.flowEdge(textInput, ai) },
-    { id: 'e4', source: 'a1', target: 'h1', ...M.flowEdge(ai, htmlOut) },
-    { id: 'e5', source: 'a1', target: 'm1', ...M.flowEdge(ai, mdOut) }
-  ];
-  const valid = M.validate({ ...M.empty(), nodes: [taskInput, promptInput, textInput, ai, htmlOut, mdOut, plainTopic], edges: edges.slice(0, 4) });
-  assert.equal(valid.edges.length, 4);
-  assert.throws(() => M.validate({ ...M.empty(), nodes: [taskInput, promptInput, textInput, ai, htmlOut, mdOut], edges }), /只能连接一个输出/);
-  assert.equal(M.migrateLegacy({ ...M.empty(), nodes: [ai, htmlOut, mdOut], edges: edges.slice(3) }).edges.length, 1);
+  // 所有思维导图节点均可挂载父子分支，也可建立任意跨分支关系连线（不再因端口类型报错）
+  const valid = M.validate({
+    ...M.empty(),
+    nodes: [root, archNode, specNode],
+    edges: [{ id: 'e-rel', source: 'arch', target: 'spec', label: '依赖规范' }]
+  });
+  assert.equal(valid.nodes.length, 3);
+  assert.equal(valid.edges.length, 1);
+  assert.equal(valid.nodes[1].summary, archNode.summary);
 
-  // AI 节点内部禁止保存任务说明/提示词或密钥等非模型参数属性
-  assert.throws(() => M.validate({ ...M.empty(), nodes: [{ ...ai, content: '夹带提示词' }] }), /仅保存模型提供商/);
-  assert.throws(() => M.validate({ ...M.empty(), nodes: [{ ...ai, aiConfig: { ...ai.aiConfig, apiKey: 'secret' } }] }), /仅允许配置/);
+  // 禁止在节点或 AI 配置中保存密钥、未知顶层字段或非 HTML/Markdown 输出格式
+  assert.throws(() => M.validate({ ...M.empty(), nodes: [{ ...archNode, ai: { ...archNode.ai, config: { ...archNode.ai.config, apiKey: 'secret' } } }] }), /禁止包含密钥/);
+  assert.throws(() => M.validate({ ...M.empty(), nodes: [{ ...specNode, ai: { ...specNode.ai, outputFormat: 'pdf' } }] }), /仅限 HTML 页面或 Markdown 文档/);
+  assert.throws(() => M.validate({ ...M.empty(), nodes: [{ ...root, content: '旧字段' }] }), /未允许的属性/);
 
-  // 输出严格限定在 HTML 和 Markdown
-  assert.throws(() => M.flowEdge(ai, plainTopic), /仅限 HTML 页面或 Markdown 文档/);
-  assert.throws(() => M.flowEdge(ai, taskInput), /仅限 HTML 页面或 Markdown 文档/);
-  assert.throws(() => M.validate({ ...M.empty(), nodes: [{ id: 'x', name: 'PDF', parentId: null, x: 0, y: 0, kind: 'pdf', content: 'x' }] }), /仅限 HTML 页面或 Markdown 文档/);
-
-  // 旧版 asset / 带内联 content 的 ai 节点平滑迁移为输入节点 + 纯模型参数 AI 节点
-  const legacy = {
+  // 旧版拆分在画布上的 input + ai + html/markdown 节点自动吸收合并为统一思维导图节点
+  const legacySeparated = {
     version: 1,
     nodes: [
-      { id: 'old-asset', name: '旧素材', parentId: null, x: 0, y: 0, kind: 'asset', content: '旧资料' },
-      { id: 'old-ai', name: '旧AI', parentId: null, x: 260, y: 0, kind: 'ai', content: '旧任务说明' },
-      { id: 'old-html', name: '旧页面', parentId: null, x: 520, y: 0, kind: 'html', pageId: 'p-old' }
+      { id: 'topic-1', name: '中心主题', parentId: null, x: 0, y: 0 },
+      { id: 'in-task', name: '任务', parentId: null, x: 0, y: 120, kind: 'input', inputRole: 'task', content: '分析工程架构' },
+      { id: 'in-prompt', name: '提示词', parentId: null, x: 0, y: 220, kind: 'input', inputRole: 'prompt', content: '结构清晰' },
+      { id: 'old-ai', name: 'AI 节点', parentId: null, x: 260, y: 160, kind: 'ai', aiConfig: { providerId: 'sub2api', model: 'gpt-6.2-astra', temperature: null, topP: null, maxTokens: null, reasoningEffort: 'high', timeoutSeconds: 120 } },
+      { id: 'out-html', name: 'HTML Editor 的系统结构', parentId: null, x: 520, y: 160, kind: 'html', pageId: 'p-old' }
     ],
     edges: [
-      { id: 'oe1', source: 'old-asset', target: 'old-ai', sourcePort: 'material', targetPort: 'input', label: '输入 →' },
-      { id: 'oe2', source: 'old-ai', target: 'old-html', sourcePort: 'html', targetPort: 'page', label: '输出 →' }
+      { id: 'oe1', source: 'in-task', target: 'old-ai', sourcePort: 'task', targetPort: 'input', label: '任务说明 →' },
+      { id: 'oe2', source: 'in-prompt', target: 'old-ai', sourcePort: 'prompt', targetPort: 'input', label: '提示词 →' },
+      { id: 'oe3', source: 'old-ai', target: 'out-html', sourcePort: 'output', targetPort: 'html', label: 'HTML 输出 →' }
     ],
     hiddenPages: []
   };
-  const migrated = M.validate(M.migrateLegacy(legacy));
-  assert.equal(migrated.nodes.length, 4);
-  const migratedAi = migrated.nodes.find(n => n.id === 'old-ai');
-  assert.equal(migratedAi.content, undefined);
-  assert.ok(migratedAi.aiConfig);
-  assert.ok(migrated.nodes.some(n => n.kind === 'input' && n.inputRole === 'task' && n.content === '旧任务说明'));
+  const migrated = M.validate(M.migrateLegacy(legacySeparated));
+  assert.equal(migrated.nodes.length, 2);
+  const mergedNode = migrated.nodes.find(n => n.id === 'old-ai');
+  assert.equal(mergedNode.name, 'HTML Editor 的系统结构');
+  assert.equal(mergedNode.pageId, 'p-old');
+  assert.deepEqual(mergedNode.ai.inputs, [
+    { id: 'in-task', role: 'task', name: '任务', content: '分析工程架构' },
+    { id: 'in-prompt', role: 'prompt', name: '提示词', content: '结构清晰' }
+  ]);
+  assert.equal(mergedNode.ai.config.model, 'gpt-6.2-astra');
+  assert.equal(mergedNode.ai.outputFormat, 'html');
+
+  // 支持同一节点内挂载多个命名输入子节点（包含多个同角色文本/提示词子节点）
+  const multiSubnodeValidated = M.validate({
+    ...M.empty(),
+    nodes: [{
+      id: 'multi-1',
+      name: '多输入节点',
+      parentId: null,
+      x: 0,
+      y: 0,
+      ai: {
+        inputs: [
+          { id: 's1', role: 'task', name: '架构目标', content: '生成系统分层图' },
+          { id: 's2', role: 'prompt', name: '视觉约束', content: '采用亮色工程蓝图' },
+          { id: 's3', role: 'text', name: 'package.json', content: '{"name":"kanban"}' },
+          { id: 's4', role: 'text', name: 'hub.tool.toml', content: 'id = "dev.kanban.app"' }
+        ],
+        config: M.defaultAiConfig({ providerId: 'sub2api', model: 'gpt-6.2-astra' }),
+        outputFormat: 'html',
+        markdown: ''
+      }
+    }]
+  });
+  assert.equal(multiSubnodeValidated.nodes[0].ai.inputs.length, 4);
+  assert.equal(multiSubnodeValidated.nodes[0].ai.inputs[3].name, 'hub.tool.toml');
 });

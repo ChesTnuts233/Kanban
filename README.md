@@ -11,6 +11,14 @@ Kanban 是独立运行在 HUB 四目录架构（`<HUB_HOME>/repos/dev.kanban.app
 - **协作工具**：经 HUB 调度 `dev.kanban.editor`（HTML Editor）打开或生成 HTML 页面快照，自身不加载 GrapesJS。
 - **数据与缓存隔离**：运行期严格读写 `HUB_TOOL_DATA_DIR`（`userdata/dev.kanban.app/{dev,release}`）与 `HUB_TOOL_CACHE_DIR`。
 
+## 让 AI 节点读取工程
+
+在任务说明或提示词里写：**请读取 "/绝对路径/我的工程"，根据源码整理架构说明。** 连接 AI 节点并运行，确认弹窗中的目录和模型服务商。带空格的路径请加双引号。第一次授权后，在同一次应用会话、同一服务商下可用 `./src` 等相对路径。每次运行限定一个目录或文件。
+
+普通生成与工程读取均由随应用安装的 OpenCode 执行；Kanban 不调度模型轮次，也不保留内置生成回退。Sub2API 使用 Responses，其他提供商使用所选协议。模型服务不可用、协议不兼容或运行超时，均保留原节点；不会换服务商发送资料。仅获取模型列表仍由设置界面直接访问服务商。
+
+OpenCode 在独立的临时目录运行，不加载工程配置或第三方插件。每次授权只开放三个只读工具：列目录、搜索文本、分段读文件；未授权不提供工程工具。被读取的内容会发送给所选服务商，文件名过滤不能识别正文里的秘密。Console 显示工具活动，以及 Responses 服务商实际返回的公开摘要；没有摘要时会明确提示。成功后只更新已连接的输出。
+
 ## Debug 快速启动
 
 默认自动打开独立 **DevTools** 窗口，并将调试数据与日志分别写入 `<HUB_HOME>/userdata/dev.kanban.app/dev` 与 `<HUB_HOME>/cache/tools/dev.kanban.app/dev/debug-logs`（保持 `repos/` 源码仓零污染）。
