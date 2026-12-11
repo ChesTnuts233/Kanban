@@ -7,6 +7,7 @@
   const nodeTooltip = $('node-tooltip'), wbSubnodeTooltip = $('wb-subnode-tooltip');
   let data = { ...M.empty(), revision: 0 }, selected = new Set(), selectedEdge = null;
   let providersCache = [], lastRouting = null, windowMaximized = false;
+  let activeProjectFile = null, activeProjectName = null;
   const workingAi = new Set();
   let documentEpoch = 0;
   let zoom = 1, tx = 100, ty = 140, busy = false, gesture = null, linkSource = null, space = false;
@@ -125,23 +126,13 @@
 
   function fit() {
     const nodes = M.visible(data);
-    if (!nodes.length) { zoom = 1; tx = surface.clientWidth / 2 - 92; ty = surface.clientHeight / 2 - 22; transform(); return; }
-    let left = Math.min(...nodes.map(n => n.x)), top = Math.min(...nodes.map(n => n.y));
-    let right = Math.max(...nodes.map(n => n.x + 184)), bottom = Math.max(...nodes.map(n => n.y + height(n.id)));
-    if (lastRouting) {
-      for (const rel of lastRouting.relationshipPaths) {
-        for (const [px, py] of rel.points) {
-          left = Math.min(left, px - 12);
-          right = Math.max(right, px + 12);
-          top = Math.min(top, py - 12);
-          bottom = Math.max(bottom, py + 12);
-        }
-      }
-    }
+    if (!nodes.length) { zoom = 1; tx = 80; ty = surface.clientHeight / 2 - 22; transform(); return; }
+    const left = Math.min(...nodes.map(n => n.x)), top = Math.min(...nodes.map(n => n.y));
+    const right = Math.max(...nodes.map(n => n.x + 184)), bottom = Math.max(...nodes.map(n => n.y + height(n.id)));
     const width = right - left, heightMax = bottom - top;
-    zoom = Math.max(.2, Math.min(1.15, (surface.clientWidth - 120) / width, (surface.clientHeight - 120) / Math.max(76, heightMax)));
-    tx = (surface.clientWidth - width * zoom) / 2 - left * zoom;
-    ty = (surface.clientHeight - Math.max(76, heightMax) * zoom) / 2 - top * zoom;
+    zoom = Math.max(.2, Math.min(1.08, (surface.clientWidth - 110) / width, (surface.clientHeight - 96) / Math.max(76, heightMax)));
+    tx = Math.max(52, (surface.clientWidth - width * zoom) / 2) - left * zoom;
+    ty = Math.max(36, (surface.clientHeight - Math.max(76, heightMax) * zoom) / 2) - top * zoom;
     transform();
   }
 
@@ -182,7 +173,7 @@
       depth++;
     }
     const parent = n?.parentId ? node(n.parentId) : null;
-    const side = !parent ? 'center' : (n.x < parent.x ? 'left' : 'right');
+    const side = !parent ? 'root' : 'right';
     const color = (n?.color && n.color !== 'neutral') ? n.color : (topBranch?.color || 'neutral');
     return { depth, side, color };
   }
@@ -263,6 +254,7 @@
         rel.classList.toggle('active-rel', isSel);
         rel.setAttribute('marker-end', isSel ? 'url(#rel-arrow-active)' : 'url(#rel-arrow)');
       }
+      for (const hit of svg.querySelectorAll('.edge-hit')) hit.classList.toggle('active-rel', hit.dataset.edge === selectedEdge);
       for (const lbl of svg.querySelectorAll('.edge-label')) lbl.classList.toggle('active-rel', lbl.dataset.edgeLabel === selectedEdge);
       return;
     }
@@ -312,6 +304,9 @@
       const on = activeRels.has(rel.dataset.edge);
       rel.classList.toggle('active-rel', on);
       rel.setAttribute('marker-end', on ? 'url(#rel-arrow-active)' : 'url(#rel-arrow)');
+    }
+    for (const hit of svg.querySelectorAll('.edge-hit')) {
+      hit.classList.toggle('active-rel', activeRels.has(hit.dataset.edge));
     }
     for (const lbl of svg.querySelectorAll('.edge-label')) {
       lbl.classList.toggle('active-rel', activeRels.has(lbl.dataset.edgeLabel));
@@ -1394,6 +1389,63 @@
     });
   }
 
+  function setProjectMeta(filePath = null, fileName = null) {
+    activeProjectFile = typeof filePath === 'string' && filePath ? filePath : null;
+    activeProjectName = typeof fileName === 'string' && fileName ? fileName : null;
+    const titleText = activeProjectName ? 'Kanban — ' + activeProjectName : 'Kanban';
+    document.title = titleText;
+    const titleEl = document.querySelector('#titlebar .window-title');
+    if (titleEl) {
+      titleEl.textContent = titleText;
+      if (activeProjectFile) titleEl.title = activeProjectFile;
+      else titleEl.removeAttribute('title');
+    }
+  }
+
+  function newProject() {
+    return run(async () => {
+      const res = await call(window.studio.projectNew({}));
+      if (!res) return;
+      data = res.document;
+      history = [];
+      future = [];
+      selected.clear();
+      selectedEdge = null;
+      documentEpoch++;
+      setProjectMeta(res.projectFile, res.projectFileName);
+      render();
+      fit();
+      toast(t('toast.projectCreated'));
+    });
+  }
+
+  function openProject() {
+    return run(async () => {
+      const res = await call(window.studio.projectOpen({}));
+      if (!res) return;
+      data = res.document;
+      history = [];
+      future = [];
+      selected.clear();
+      selectedEdge = null;
+      documentEpoch++;
+      setProjectMeta(res.projectFile, res.projectFileName);
+      render();
+      fit();
+      toast(t('toast.projectOpened', { name: res.projectFileName || 'Kanban', pages: res.pages ?? 0 }));
+    });
+  }
+
+  function saveProject(saveAs = false) {
+    return run(async () => {
+      const res = await call(window.studio.projectSave({ document: data, saveAs }));
+      data = res.document;
+      setProjectMeta(res.projectFile, res.projectFileName);
+      render();
+      if (res.saved) toast(t('toast.projectSaved', { name: res.projectFileName || 'Kanban' }));
+    });
+  }
+
   function exportPages() {
     return run(async () => {
       const value = await call(window.studio.bundleSnapshot(null));
@@ -1436,8 +1488,10 @@
     const n = one(), has = Boolean(n), canDelete = selected.size > 0 || Boolean(selectedEdge);
     const common = [[t('menu.undo'), () => undo(), 'Ctrl Z', history.length > 0], [t('menu.redo'), () => undo(true), 'Ctrl Shift Z', future.length > 0], null, [t('menu.deleteSelected'), erase, 'Delete', canDelete]];
     if (kind === 'file') return [
-      [t('menu.openMindmap'), () => run(async () => { const value = await call(window.studio.mindmapImport()); if (!value) return; const before = snapshot(); data = { ...value, revision: data.revision }; await persist(before); documentEpoch++; fit(); })],
-      [t('menu.saveCopy'), () => run(async () => { const result = await call(window.studio.mindmapExport(data)); data = result.document; if (result.exported) toast(t('toast.mindmapSaved')); })], null,
+      [t('menu.newProject'), () => newProject(), 'Ctrl N'],
+      [t('menu.openProject'), () => openProject(), 'Ctrl O'],
+      [t('menu.saveProject'), () => saveProject(false), 'Ctrl S'],
+      [t('menu.saveProjectAs'), () => saveProject(true), 'Ctrl Shift S'], null,
       [t('menu.openHtmlFile'), () => run(async () => { await call(window.studio.openEditor({ action: 'file' })); await sync(); fit(); })],
       [t('menu.importBundle'), () => run(async () => { await call(window.studio.bundleImport()); await sync(); fit(); })],
       [t('menu.exportBundle'), exportPages]
@@ -1478,8 +1532,8 @@
         ...(!n.pageId ? [[t('menu.openHtmlEditor'), () => openHtml(n.id)]] : []),
         ...(n.ai?.markdown?.trim() ? [[t('menu.exportMd'), () => exportMarkdownNode(n.id)]] : []),
         null,
-        [t('menu.newSubtopic'), () => create(n.id, { x: n.x + (nodeMeta(n).side === 'left' ? -286 : 286), y: n.y })],
-        [t('menu.newSibling'), () => create(n.parentId, { x: n.x, y: n.y + 84 })],
+        [t('menu.newSubtopic'), () => create(n.id, { x: n.x + 286, y: n.y })],
+        [t('menu.newSibling'), () => create(n.parentId, { x: n.x, y: n.y + 72 })],
         [t('menu.connectTo'), () => beginLink(n.id)],
         [t('menu.toggleFold'), () => change(() => n.collapsed = !n.collapsed)],
         [t('menu.detachParent'), () => change(() => n.parentId = null), null, Boolean(n.parentId)],
@@ -1641,11 +1695,10 @@
         const parent = node(g.target);
         parent.collapsed = false;
         const roots = [...selected].filter(id => ![...selected].some(other => other !== id && M.descendants(data, other).has(id)));
-        const parentSide = nodeMeta(parent).side === 'left' ? -1 : 1;
         for (const id of roots) {
-          const n = node(id), branch = M.descendants(data, id), x = parent.x + parentSide * 286;
+          const n = node(id), branch = M.descendants(data, id), x = parent.x + 286;
           let y = parent.y;
-          while (data.nodes.some(k => !branch.has(k.id) && Math.abs(k.x - x) < 190 && Math.abs(k.y - y) < 58)) y += 76;
+          while (data.nodes.some(k => !branch.has(k.id) && Math.abs(k.x - x) < 190 && Math.abs(k.y - y) < 58)) y += 72;
           const dx = x - n.x, dy = y - n.y;
           n.parentId = parent.id;
           for (const child of data.nodes) if (branch.has(child.id)) { child.x += dx; child.y += dy; }
@@ -1675,7 +1728,9 @@
     else if (mod && e.key === '0') { e.preventDefault(); fit(); }
     else if (mod && e.key === '1') { e.preventDefault(); setZoom(1); }
     else if (mod && ['+', '=', '-'].includes(e.key)) { e.preventDefault(); setZoom(zoom * (e.key === '-' ? 1 / 1.2 : 1.2)); }
-    else if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); run(() => toast(t('toast.autoSaved'))); }
+    else if (mod && e.key.toLowerCase() === 'n') { e.preventDefault(); newProject(); }
+    else if (mod && e.key.toLowerCase() === 'o') { e.preventDefault(); openProject(); }
+    else if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); saveProject(e.shiftKey); }
     else if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); erase(); }
     else if (e.key === 'F2' && one()) { e.preventDefault(); rename(one().id); }
     else if (e.key === 'Enter' && one()) {
@@ -1705,10 +1760,11 @@
     else if (action === 'redo') undo(true);
     else if (action === 'select-all') { selected = new Set(M.visible(data).map(n => n.id)); selection(); }
   });
-  window.kanban = { state: () => M.clone(data), idle: () => queue, fit, locale: () => i18n.locale };
+  window.kanban = { state: () => M.clone(data), idle: () => queue, fit, locale: () => i18n.locale, projectFile: () => activeProjectFile };
   run(async () => {
     const uiCfg = await call(window.studio.settingsGet()).catch(() => ({ locale: 'zh-CN' }));
     i18n.setLocale(uiCfg?.locale || 'zh-CN');
+    setProjectMeta(uiCfg?.projectFile, uiCfg?.projectFileName);
     applyLocaleUI();
     await sync();
     fit();

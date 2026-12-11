@@ -178,7 +178,7 @@ const path = require('node:path');
       dialog.showSaveDialog = () => new Promise(resolve => { globalThis.finishTestSave = () => { dialog.showSaveDialog = original; resolve({ canceled: true }); }; });
     });
     await page.locator('[data-menu="file"]').click();
-    await page.getByRole('menuitem', { name: '保存副本…', exact: true }).click();
+    await page.getByRole('menuitem', { name: '工程另存为…', exact: true }).click();
     await card(specId).click({ button: 'right' });
     await page.getByRole('menuitem', { name: '正在处理画布操作…' }).waitFor();
     await app.evaluate(() => globalThis.finishTestSave());
@@ -229,7 +229,20 @@ const path = require('node:path');
       });
     });
     assert.equal(allOrthogonal, true);
-    console.log('PASS 独立模式拖拽、撤销重做、直角避障连线与聚焦高亮正常');
+    // 自动整理保持严格从左到右单向树形结构：根节点位于左侧，子节点统一向右对齐展开
+    await page.locator('[data-menu="edit"]').click();
+    await page.getByRole('menuitem', { name: '自动整理', exact: true }).click();
+    await idle();
+    const arrangedNodes = (await state()).nodes;
+    const rNode = arrangedNodes.find(n => n.id === rootId);
+    const aNode = arrangedNodes.find(n => n.id === archId);
+    const sNode = arrangedNodes.find(n => n.id === specId);
+    assert.equal(rNode.x, 0);
+    assert.equal(aNode.x, sNode.x);
+    assert.ok(aNode.x > rNode.x);
+    assert.equal(await card(archId).getAttribute('data-side'), 'right');
+    assert.equal(await card(specId).getAttribute('data-side'), 'right');
+    console.log('PASS 独立模式拖拽、撤销重做、从左到右树形自动整理、直角避障连线与聚焦高亮正常');
 
     await context(card(specId), '打开 HTML 编辑器');
     await page.locator('#toast.error').waitFor({ state: 'visible' });
@@ -596,6 +609,134 @@ const path = require('node:path');
     assert.equal(await page.evaluate(() => document.documentElement.lang), 'zh-CN');
     assert.equal(await page.locator('[data-menu="file"]').textContent(), '文件');
     console.log('PASS 多语言默认中文、实时切换英文与持久化恢复校验通过');
+
+    // 10. 单一 .kanban 工程文件全量保存与全新空白环境（离线无 HUB）跨机/跨目录无损打开校验
+    const beforeArchiveState = await state();
+    const rootPageId = beforeArchiveState.nodes.find(n => n.id === rootId).pageId;
+    const archPageId = beforeArchiveState.nodes.find(n => n.id === archId).pageId;
+    const connectRes = await page.evaluate(
+      input => window.studio.libraryConnect(input),
+      { sourceId: rootPageId, targetId: archPageId, elementId: 'nav-arch-btn', label: '跳转系统结构' }
+    );
+    assert.equal(connectRes.ok, true);
+
+    const portableFile = path.join(userData, 'portable-all-in-one.kanban');
+    const firstSave = await page.evaluate(
+      ({ doc, filePath }) => window.studio.projectSave({ document: doc, filePath }),
+      { doc: beforeArchiveState, filePath: portableFile }
+    );
+    assert.equal(firstSave.ok && firstSave.data.saved, true);
+    assert.equal(firstSave.data.projectFileName, 'portable-all-in-one.kanban');
+
+    // 绑定外部 .kanban 路径后，在界面修改节点标题并按快捷键直接保存工程，验证无需弹框即可同步更新该 .kanban 文件
+    await page.reload();
+    await page.locator('body[data-ready="true"]').waitFor();
+    assert.equal(await page.locator('#titlebar .window-title').textContent(), 'Kanban — portable-all-in-one.kanban');
+    await context(card(rootId), '重命名');
+    await renameInline('单文件直存总览');
+    await page.keyboard.press(mod + '+s');
+    await idle();
+    assert.match(await page.locator('#toast').textContent(), /工程已保存：portable-all-in-one\.kanban/);
+
+    // 校验磁盘上的 .kanban 单文件为 ZIP 容器，包含全部 HTML 快照与工程且严禁泄露任何 API Key
+    const archiveRaw = await fs.readFile(portableFile);
+    assert.equal(archiveRaw.subarray(0, 2).toString('utf8'), 'PK');
+    assert.equal(archiveRaw.includes(Buffer.from('sk-e2e-secret-999')), false);
+    const { unzipSync, strFromU8 } = require('fflate');
+    const unzipped = unzipSync(archiveRaw);
+    for (const [entryName, entryBytes] of Object.entries(unzipped)) {
+      const text = strFromU8(entryBytes);
+      assert.ok(!text.includes('sk-e2e-secret-999'), `归档条目 ${entryName} 绝不能包含 API Key`);
+    }
+    assert.ok(unzipped[`pages/${archPageId}/project.json`]);
+    assert.ok(unzipped[`pages/${archPageId}/index.html`]);
+    assert.ok(strFromU8(unzipped[`pages/${archPageId}/index.html`]).includes(agentMarker));
+
+    // 启动全新空白 userDataB 的独立离线 Electron 实例（模拟另一台电脑 KooPC 拉取后直接打开 .kanban 文件）
+    const userDataB = path.join(root, '.runtime-test', 'kanban-standalone-envB-' + Date.now());
+    await fs.mkdir(userDataB, { recursive: true });
+    const envB = { ...env, STUDIO_TEST_USER_DATA: userDataB };
+    let appB;
+    try {
+      appB = await electron.launch({
+        ...(process.env.STUDIO_EXECUTABLE
+          ? { executablePath: process.env.STUDIO_EXECUTABLE, args: [] }
+          : { args: [path.join(root, 'electron/kanban-main.cjs')] }),
+        env: envB,
+        timeout: 60000
+      });
+      const pageB = await appB.firstWindow();
+      pageB.setDefaultTimeout(15000);
+      pageB.on('pageerror', error => errors.push('envB: ' + error.message));
+      await pageB.waitForSelector('body[data-ready="true"]', { timeout: 30000 });
+      assert.equal((await pageB.evaluate(() => window.kanban.state())).nodes.length, 0);
+
+      // 同时验证全新环境兼容打开旧版纯 JSON .kanban，再打开新版全量 .kanban 单文件工程
+      const legacyJsonFile = path.join(userDataB, 'legacy-v1.kanban');
+      await fs.writeFile(
+        legacyJsonFile,
+        JSON.stringify({
+          version: 1,
+          nodes: [{ id: 'leg-1', name: '旧版纯JSON节点', parentId: null, x: 0, y: 0, summary: '旧版兼容简介' }],
+          edges: [],
+          hiddenPages: []
+        }),
+        'utf8'
+      );
+      const legacyOpened = await pageB.evaluate(p => window.studio.projectOpen({ filePath: p }), legacyJsonFile);
+      assert.equal(legacyOpened.ok && legacyOpened.data.kind === 'legacy-json', true);
+
+      // 打开全量自包含 portable-all-in-one.kanban 并触发界面同步
+      const openedB = await pageB.evaluate(p => window.studio.projectOpen({ filePath: p }), portableFile);
+      assert.equal(openedB.ok && openedB.data.kind === 'archive', true);
+      assert.equal(openedB.data.pages, 2);
+      assert.equal(openedB.data.links, 1);
+      await pageB.reload();
+      await pageB.locator('body[data-ready="true"]').waitFor();
+      assert.equal(await pageB.locator('#titlebar .window-title').textContent(), 'Kanban — portable-all-in-one.kanban');
+
+      const stateB = await pageB.evaluate(() => window.kanban.state());
+      assert.equal(stateB.nodes.length, 3);
+      assert.equal(stateB.edges.length, 2);
+      assert.equal(stateB.nodes.find(n => n.id === rootId).name, '单文件直存总览');
+
+      // 验证悬停简介、AI 多输入子节点、Markdown 预览、页面跳转连接及离线 HTML 预览在空白环境 B 全部 100% 可用
+      await pageB.locator(`.topic[data-id="${rootId}"]`).hover();
+      await pageB.locator('#node-tooltip:not([hidden])').waitFor();
+      assert.equal(await pageB.locator('#node-tooltip .hover-popover-body').textContent(), multiLineSummary);
+
+      await pageB.locator(`.topic[data-id="${specId}"]`).dblclick();
+      await pageB.locator('#workbench-dialog[open]').waitFor();
+      assert.match(await pageB.locator('#md-preview').innerHTML(), /<h1>产品规格说明<\/h1>/);
+      await pageB.locator('#wb-cancel').click();
+      await pageB.locator('#workbench-dialog').waitFor({ state: 'hidden' });
+
+      await pageB.locator(`.topic[data-id="${archId}"]`).click();
+      await pageB.keyboard.press('Enter');
+      await pageB.locator('#workbench-dialog[open]').waitFor();
+      assert.equal(await pageB.locator('#wb-subnode-list .wb-subnode').count(), 3);
+      assert.equal(await pageB.locator('#wb-reasoning').inputValue(), 'ultra');
+      await pageB.locator('#wb-cancel').click();
+      await pageB.locator('#workbench-dialog').waitFor({ state: 'hidden' });
+
+      const linksInB = await pageB.evaluate(() => window.studio.libraryLinks());
+      assert.equal(linksInB.ok && linksInB.data.length === 1, true);
+      assert.equal(linksInB.data[0].label, '跳转系统结构');
+
+      await appB.evaluate(({ shell }) => {
+        globalThis.__envBOpenedUrls = [];
+        shell.openExternal = async url => { globalThis.__envBOpenedUrls.push(url); };
+      });
+      await pageB.locator(`.topic[data-id="${archId}"]`).dblclick();
+      await pageB.evaluate(() => window.kanban.idle());
+      const envBUrls = await appB.evaluate(() => globalThis.__envBOpenedUrls);
+      assert.equal(envBUrls.length, 1);
+      const envBHtml = await (await fetch(envBUrls[0])).text();
+      assert.ok(envBHtml.includes(agentMarker));
+      console.log('PASS 单一 .kanban 工程文件全量保存并在全新空白离线环境无损恢复导图、多输入子节点、Markdown、HTML 工程与页面跳转关系');
+    } finally {
+      await appB?.close().catch(() => {});
+    }
 
     assert.deepEqual(errors, []);
     console.log('PASS 独立模式持久化 mindmap.json 与密钥隔离校验通过');

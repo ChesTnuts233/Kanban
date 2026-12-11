@@ -8,6 +8,8 @@ const {atomicWrite,validateProject,readProject} = require('./storage.cjs');
 const {buildLinkedHtml} = require('./interaction.cjs');
 const {kanbanMenuTemplate} = require('./menu.cjs');
 const {AiProviderStore} = require('./ai-providers.cjs');
+const kanbanArchive = require('./kanban-archive.cjs');
+const MindmapModel = require('../renderer/mindmap-model.js');
 const I18n = require('../renderer/i18n.js');
 if (process.env.STUDIO_TOOL_ROLE === 'kanban' && !process.connected) throw new Error('请通过 HUB 打开 Kanban');
 const hubMode = Boolean(process.connected && process.env.STUDIO_TOOL_ROLE === 'kanban');
@@ -19,17 +21,41 @@ else if (debugMode && process.env.STUDIO_DEBUG_USER_DATA) app.setPath('userData'
 const indexPath=path.join(__dirname,'../renderer/kanban.html');
 const appIconPath=path.join(__dirname,'../assets/'+(app.isPackaged?'icon':'icon-debug')+(process.platform==='win32'?'.ico':'.png'));
 let library, mindmap, aiProviders, browserPreview, mainWindow, previewSessionReady=false, quitting=false, desktopReady=false;
-let currentLocale = I18n.DEFAULT_LOCALE, settingsQueue = Promise.resolve();
+let currentLocale = I18n.DEFAULT_LOCALE, currentProjectFile = null, settingsQueue = Promise.resolve();
 const uiSettingsFile = () => path.join(app.getPath('userData'), 'ui-settings.json');
 const tr = (key, params) => I18n.translate(currentLocale, key, params);
+function projectFileMeta() {
+  return {
+    projectFile: currentProjectFile,
+    projectFileName: currentProjectFile ? path.basename(currentProjectFile) : null
+  };
+}
 async function loadUiSettings() {
   try {
     const raw = JSON.parse(await fs.readFile(uiSettingsFile(), 'utf8'));
     currentLocale = I18n.SUPPORTED_LOCALES.includes(raw?.locale) ? raw.locale : I18n.DEFAULT_LOCALE;
+    if (typeof raw?.projectFile === 'string' && path.isAbsolute(raw.projectFile)) {
+      const exists = await fs.stat(raw.projectFile).then(s => s.isFile()).catch(() => false);
+      currentProjectFile = exists ? path.resolve(raw.projectFile) : null;
+    } else {
+      currentProjectFile = null;
+    }
   } catch {
     currentLocale = I18n.DEFAULT_LOCALE;
+    currentProjectFile = null;
   }
-  return { locale: currentLocale };
+  return { locale: currentLocale, ...projectFileMeta() };
+}
+function persistUiSettings() {
+  settingsQueue = settingsQueue.catch(() => {}).then(async () => {
+    await atomicWrite(
+      uiSettingsFile(),
+      JSON.stringify({ version: 1, locale: currentLocale, projectFile: currentProjectFile }, null, 2),
+      true
+    );
+    return { locale: currentLocale, ...projectFileMeta() };
+  });
+  return settingsQueue;
 }
 function rebuildAppMenu() {
   const template = kanbanMenuTemplate(process.platform, action => {
@@ -46,13 +72,11 @@ function saveUiLocale(nextLocale) {
   if (!I18n.SUPPORTED_LOCALES.includes(nextLocale)) {
     return Promise.reject(new Error('Unsupported locale'));
   }
-  settingsQueue = settingsQueue.catch(() => {}).then(async () => {
-    currentLocale = nextLocale;
-    await atomicWrite(uiSettingsFile(), JSON.stringify({ version: 1, locale: currentLocale }, null, 2), true);
+  currentLocale = nextLocale;
+  return persistUiSettings().then(saved => {
     rebuildAppMenu();
-    return { locale: currentLocale };
+    return saved;
   });
-  return settingsQueue;
 }
 const previews=new Set();
 const allowedMethods = new Set(['list','links','find','register','rename','move','remove','connect','disconnect']);
@@ -82,7 +106,7 @@ if (hubMode) {
     return result;
   });
   channel.handle('open',async({input} = {})=>{
-    if(!mainWindow)await createKanbanWindow();
+    if(!mainWindow || mainWindow.isDestroyed())await createKanbanWindow();
     if(mainWindow.isMinimized())mainWindow.restore();
     mainWindow.show();
     mainWindow.focus();
@@ -103,7 +127,7 @@ function installKanbanHandlers() {
     const answer=await dialog.showMessageBox(mainWindow,{type:'question',message:tr('dlg.authMessage'),detail:tr('dlg.authDetail',{scope,name:dest.name,baseUrl:dest.baseUrl}),buttons:[tr('dlg.cancel'),tr('dlg.allowRead')],defaultId:0,cancelId:0});
     return answer.response===1;
   });
-  handle('settings:get', async () => ({ locale: currentLocale }));
+  handle('settings:get', async () => ({ locale: currentLocale, ...projectFileMeta() }));
   handle('settings:set-locale', locale => saveUiLocale(locale));
   handle('providers:list', () => aiProviders.list());
   handle('providers:save', input => aiProviders.saveProvider(input));
@@ -194,21 +218,168 @@ function installKanbanHandlers() {
     await atomicWrite(file, content, true);
     return {exported: true, path: file};
   });
+  async function saveKanbanProject({ document: inputDoc = null, saveAs = false, filePath = null, bind = true } = {}) {
+    const savedDoc = inputDoc ? await mindmap.save(inputDoc) : await mindmap.load();
+    const libraryNodes = await library.list();
+    const knownLibIds = new Set(libraryNodes.map(n => n.id));
+    const referencedIds = new Set(
+      savedDoc.nodes.map(n => n.pageId).filter(id => id && knownLibIds.has(id))
+    );
+    const workspace = await library.exportWorkspace(referencedIds);
+    const exportedPageIds = new Set(workspace.pages.map(p => p.id));
+    const archiveMindmap = MindmapModel.clone(savedDoc);
+    for (const n of archiveMindmap.nodes) {
+      if (n.pageId && !exportedPageIds.has(n.pageId)) delete n.pageId;
+    }
+    archiveMindmap.hiddenPages = (archiveMindmap.hiddenPages || []).filter(id => exportedPageIds.has(id));
+
+    let file = null;
+    if (process.env.STUDIO_TEST_USER_DATA && typeof filePath === 'string' && path.isAbsolute(filePath)) {
+      file = filePath.toLowerCase().endsWith('.kanban') ? filePath : filePath + '.kanban';
+    } else if (!saveAs && bind && currentProjectFile) {
+      file = currentProjectFile;
+    } else {
+      let defaultPath = currentProjectFile;
+      if (!defaultPath) {
+        const rootTitle = (savedDoc.nodes.find(n => !n.parentId)?.name || '').trim().replace(/[<>:"/\\|?*]/g, '-').slice(0, 80);
+        defaultPath = rootTitle
+          ? (rootTitle.toLowerCase().endsWith('.kanban') ? rootTitle : rootTitle + '.kanban')
+          : tr('dlg.saveProjectDefault');
+      }
+      const result = await dialog.showSaveDialog(mainWindow, {
+        title: tr(saveAs ? 'dlg.saveProjectAsTitle' : 'dlg.saveProjectTitle'),
+        defaultPath,
+        filters: [{ name: tr('dlg.projectFilter'), extensions: ['kanban'] }]
+      });
+      if (result.canceled || !result.filePath) {
+        return {
+          document: savedDoc,
+          saved: false,
+          exported: false,
+          path: null,
+          ...projectFileMeta(),
+          pages: workspace.pages.length,
+          links: workspace.links.length
+        };
+      }
+      file = result.filePath.toLowerCase().endsWith('.kanban') ? result.filePath : result.filePath + '.kanban';
+    }
+
+    const resolvedFile = path.resolve(file);
+    const bytes = kanbanArchive.encodeKanbanArchive({
+      name: path.basename(resolvedFile, path.extname(resolvedFile)),
+      mindmap: archiveMindmap,
+      ...workspace
+    });
+    await atomicWrite(resolvedFile, bytes, true);
+    if (bind) {
+      currentProjectFile = resolvedFile;
+      await persistUiSettings();
+    }
+    return {
+      document: savedDoc,
+      saved: true,
+      exported: true,
+      path: resolvedFile,
+      ...projectFileMeta(),
+      pages: workspace.pages.length,
+      links: workspace.links.length
+    };
+  }
+
+  async function openKanbanProject({ filePath = null } = {}) {
+    let file = null;
+    if (process.env.STUDIO_TEST_USER_DATA && typeof filePath === 'string' && path.isAbsolute(filePath)) {
+      file = filePath;
+    } else {
+      const result = await dialog.showOpenDialog(mainWindow, {
+        title: tr('dlg.openProjectTitle'),
+        properties: ['openFile'],
+        filters: [{ name: tr('dlg.projectFilter'), extensions: ['kanban', 'docmap'] }]
+      });
+      if (result.canceled || !result.filePaths?.[0]) return null;
+      file = result.filePaths[0];
+    }
+    const resolvedFile = path.resolve(file);
+    const stat = await fs.stat(resolvedFile);
+    if (!stat.isFile() || stat.size > kanbanArchive.MAX_ZIP) {
+      throw new Error('工程文件无效或超过 64 MB。');
+    }
+    const decoded = kanbanArchive.decodeKanbanFile(await fs.readFile(resolvedFile));
+    if (decoded.kind === 'archive') {
+      await library.replaceWorkspace(decoded);
+      const savedDoc = await mindmap.replace(decoded.mindmap);
+      currentProjectFile = resolvedFile;
+      await persistUiSettings();
+      refresh();
+      return {
+        document: savedDoc,
+        kind: 'archive',
+        path: resolvedFile,
+        ...projectFileMeta(),
+        pages: decoded.pages.length,
+        links: decoded.links.length
+      };
+    }
+
+    const localPages = await library.list();
+    const validLocalIds = new Set(localPages.filter(p => !p.missing).map(p => p.id));
+    for (const n of decoded.mindmap.nodes) {
+      if (n.pageId && !validLocalIds.has(n.pageId)) delete n.pageId;
+    }
+    const usedPageIds = new Set(decoded.mindmap.nodes.map(n => n.pageId).filter(Boolean));
+    decoded.mindmap.hiddenPages = [
+      ...new Set([
+        ...(decoded.mindmap.hiddenPages || []),
+        ...localPages.map(p => p.id).filter(id => !usedPageIds.has(id))
+      ])
+    ];
+    const savedDoc = await mindmap.replace(decoded.mindmap);
+    currentProjectFile = resolvedFile.toLowerCase().endsWith('.kanban') ? resolvedFile : null;
+    await persistUiSettings();
+    refresh();
+    return {
+      document: savedDoc,
+      kind: 'legacy-json',
+      path: resolvedFile,
+      ...projectFileMeta(),
+      pages: usedPageIds.size,
+      links: 0
+    };
+  }
+
+  async function newKanbanProject({ skipConfirm = false } = {}) {
+    const cur = await mindmap.read();
+    const bypassConfirm = Boolean(skipConfirm && process.env.STUDIO_TEST_USER_DATA);
+    if (cur.nodes.length > 0 && !bypassConfirm) {
+      const { response } = await dialog.showMessageBox(mainWindow, {
+        type: 'question',
+        title: tr('dlg.newProjectTitle'),
+        message: tr('dlg.newProjectMessage'),
+        detail: tr('dlg.newProjectDetail'),
+        buttons: [tr('dlg.cancel'), tr('dlg.newProjectConfirm')],
+        defaultId: 0,
+        cancelId: 0
+      });
+      if (response !== 1) return null;
+    }
+    await library.replaceWorkspace({ pages: [], links: [], bundles: [], bundleSources: {}, sources: {} });
+    const savedDoc = await mindmap.replace(MindmapModel.empty());
+    currentProjectFile = null;
+    await persistUiSettings();
+    refresh();
+    return { document: savedDoc, ...projectFileMeta() };
+  }
+
   handle('mindmap:load', () => mindmap.load());
   handle('mindmap:save', input => mindmap.save(input));
-  handle('mindmap:export', async input => {
-    const saved = await mindmap.save(input);
-    const result = await dialog.showSaveDialog(mainWindow, {title:tr('dlg.saveCopyTitle'), defaultPath:tr('dlg.saveCopyDefault'), filters:[{name:tr('dlg.mindmapFilter'),extensions:['kanban']}]});
-    if (!result.canceled && result.filePath) await atomicWrite(result.filePath, JSON.stringify(saved,null,2), true);
-    return {document:saved,exported:!result.canceled && Boolean(result.filePath)};
-  });
-  handle('mindmap:import', async () => {
-    const result = await dialog.showOpenDialog(mainWindow, {title:tr('dlg.openMindmapTitle'),properties:['openFile'],filters:[{name:tr('dlg.mindmapFilter'),extensions:['kanban','docmap']}]});
-    if (result.canceled) return null;
-    const file = result.filePaths[0];
-    if ((await fs.stat(file)).size > 8 * 1024 * 1024) throw new Error('思维导图文件超过 8 MB。');
-    const M = require('../renderer/mindmap-model.js');
-    return M.validate(M.migrateLegacy(JSON.parse(await fs.readFile(file,'utf8'))));
+  handle('project:new', input => newKanbanProject(input || {}));
+  handle('project:open', input => openKanbanProject(input || {}));
+  handle('project:save', input => saveKanbanProject(input || {}));
+  handle('mindmap:export', input => saveKanbanProject({ document: input, saveAs: true, bind: false }));
+  handle('mindmap:import', async input => {
+    const opened = await openKanbanProject(input || {});
+    return opened ? opened.document : null;
   });
   handle('kanban:window', async action => {
     if (action === 'minimize') mainWindow.minimize();

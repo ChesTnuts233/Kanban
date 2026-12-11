@@ -41,5 +41,11 @@ class MindmapStore {
     await atomicWrite(this.file, JSON.stringify(value, null, 2), true);
     return value;
   }); }
+  replace(input) { return this.serial(async () => {
+    const current = await this.read();
+    const value = { ...Model.validate(Model.migrateLegacy(input)), revision: current.revision + 1 };
+    await atomicWrite(this.file, JSON.stringify(value, null, 2), true);
+    return value;
+  }); }
 }
 module.exports = { MindmapStore };

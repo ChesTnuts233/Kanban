@@ -20,11 +20,16 @@
 - `electron/mindmap-store.cjs`：串行、带修订号的原子写入与旧页面目录迁入；损坏文件拒绝覆盖。
 - `renderer/kanban-app.js`：画布、菜单、指针交互、80 步会话内撤销重做、HUB 编辑器入口。
 - `renderer/mindmap.css`：Kanban 独立样式，不依赖 GrapesJS 或旧首页样式。
-- `electron/kanban-main.cjs` / `kanban-preload.cjs`：无边框窗口控制、独立桌面与 HUB 双模式、受信任 IPC、导图导入导出；保留 HUB 目录及 HTML 工程包接口。
+- `electron/kanban-archive.cjs`：单一 `.kanban` 工程文件归档与解包（`kanban-project` v2 ZIP 容器 + `manifest.json` SHA-256 完整性清单校验，自动识别并向后兼容旧版纯 JSON `.kanban` / `.docmap`）。
+- `electron/kanban-main.cjs` / `kanban-preload.cjs`：无边框窗口控制、独立桌面与 HUB 双模式、受信任 IPC、单一 `.kanban` 工程文件（新建 / 打开 / 保存 / 另存为）；保留 HUB 目录及 `.editorhtml` 工程包接口。
 
-每次完成编辑自动保存到 Kanban 用户数据目录的 `mindmap.json`；当前源码 HUB 入口对应 `.kanban-hub/data/kanban/mindmap.json`。原 `page-library.json` 与 HTML 工程文件保持独立。首次迁入既有页面，之后保留手工位置与主题名称。删除的页面主题记录在 `hiddenPages` 中，防止下一次同步又自动出现。
+每次编辑会自动持久化到 Kanban 默认用户数据目录（`mindmap.json` 与 `page-library.json`）；当通过「文件 → 打开工程 (.kanban)… / 保存工程 / 工程另存为…」绑定 `.kanban` 工程文件后，「保存工程」（`Ctrl/Cmd + S`）会直接将该项目的全部数据原子同步到同一份 `.kanban` 文件中：
 
-「保存副本」生成 `.kanban`（兼容打开旧 `.docmap`，包含节点、坐标、备注、父子与关系线）；它不嵌入 HTML 工程，页面关联是本机目录引用。HTML 内容继续使用「导出 HTML 工程包」的 `.editorhtml`。
+1. **思维导图结构**：全部从左到右树形节点、坐标、颜色、折叠状态、悬停简介（`summary`）、附加备注（`note`）、`pageId` 关联与跨节点关系连线（`edges`）。
+2. **节点 AI 工作台内容**：全部多输入子节点（`task` / `prompt` / `text` 及导入源码文本）、模型参数（`ai.config`，严禁包含任何 API Key 密钥凭据）、输出格式与完整 Markdown 正文（`ai.markdown`）。
+3. **HTML 页面工程与交互关系**：全部 `html-studio-v2` 页面工程（`pages/<id>/project.json`）、本地离线生成的静态 HTML 快照（`pages/<id>/index.html`，无需依赖 HUB 或外部 HTML Editor）、页面目录元数据（`library.json`）、元素级页面跳转连接（`relations.json`）及源码附件（`source/`）。
+
+在任意新环境打开同一份 `.kanban` 文件时，会自动将包内全部 HTML 页面工程与交互关系恢复到运行目录并保持节点 `pageId` 完整关联，离线预览与 HUB HTML Editor 编辑均可直接使用。
 
 ## 打包与验证
 

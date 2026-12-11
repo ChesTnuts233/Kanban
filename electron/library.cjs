@@ -2,6 +2,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { atomicWrite, validateProject, readProject } = require('./storage.cjs');
+const idOK = id => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(id);
 class PageLibrary {
   constructor(directory) { this.directory=directory; this.file=path.join(directory,'page-library.json'); this.queue=Promise.resolve(); }
   async read() {
@@ -85,5 +86,123 @@ class PageLibrary {
   disconnect(id){return this.mutate(value=>{value.links=(value.links||[]).filter(link=>link.id!==id);return true;});}
   async find(id){await this.queue.catch(()=>{});const node=(await this.read()).nodes.find(n=>n.id===id);if(!node)throw new Error('页面不在目录中。');return node;}
   async migrateRecent(recent){if(await fs.stat(this.file).then(()=>true).catch(()=>false))return;for(const item of recent){if(typeof item.path==='string'&&path.isAbsolute(item.path))await this.register(item.path,item.name);}if(!recent.length)await this.mutate(()=>true);}
+  async exportWorkspace(referencedIds=new Set()){
+    await this.queue.catch(()=>{});
+    const value=await this.read();
+    const refSet=referencedIds instanceof Set?referencedIds:new Set(referencedIds||[]);
+    const rawMap=new Map(value.nodes.map(n=>[n.id,n]));
+    const kept=[];
+    for(const node of value.nodes){
+      const exists=await fs.stat(node.path).then(s=>s.isFile()).catch(()=>false);
+      if(!exists){
+        if(refSet.has(node.id))throw new Error('关联的 HTML 页面文件已丢失：'+node.name);
+        continue;
+      }
+      const {project}=await readProject(node.path);
+      kept.push({node,project});
+    }
+    const keptIds=new Set(kept.map(item=>item.node.id));
+    const resolveParent=parentId=>{
+      let cur=parentId;const seen=new Set();
+      while(cur&&!keptIds.has(cur)&&!seen.has(cur)){seen.add(cur);cur=rawMap.get(cur)?.parentId||null;}
+      return cur&&keptIds.has(cur)?cur:null;
+    };
+    const pages=kept.map(({node,project})=>({
+      id:node.id,
+      name:node.name,
+      parentId:resolveParent(node.parentId),
+      alias:Boolean(node.alias),
+      bundleId:node.bundleId||null,
+      createdAt:node.createdAt,
+      updatedAt:node.updatedAt,
+      project
+    }));
+    const links=(value.links||[]).filter(link=>keptIds.has(link.sourceId)&&keptIds.has(link.targetId)).map(link=>({...link,kind:link.kind||'navigate'}));
+    const bundles=(value.bundles||[]).filter(b=>pages.some(p=>p.bundleId===b.id)).map(b=>({id:b.id,name:b.name,entryId:keptIds.has(b.entryId)?b.entryId:pages.find(p=>p.bundleId===b.id).id}));
+    const bundleSources={};
+    for(const bundle of bundles){
+      try{bundleSources[bundle.id]=JSON.parse(await fs.readFile(path.join(this.directory,'bundles',bundle.id,'source.json'),'utf8'));}catch{}
+    }
+    let sources={};
+    try{sources=JSON.parse(await fs.readFile(path.join(this.directory,'project-sources.json'),'utf8'))||{};}catch{}
+    return {pages,links,bundles,bundleSources,sources};
+  }
+  replaceWorkspace(snapshot={}){
+    const job=this.queue.catch(()=>{}).then(async()=>{
+      await this.read();
+      const rawPages=Array.isArray(snapshot.pages)?snapshot.pages:[];
+      const rawLinks=Array.isArray(snapshot.links)?snapshot.links:[];
+      const rawBundles=Array.isArray(snapshot.bundles)?snapshot.bundles:[];
+      if(rawPages.length>5000||rawLinks.length>10000)throw new Error('页面或交互关系数量超限。');
+      const now=new Date().toISOString(),ids=new Set();
+      const preparedPages=rawPages.map(page=>{
+        if(!page||!idOK(page.id)||ids.has(page.id))throw new Error('页面标识无效或重复。');
+        if(page.bundleId&&!idOK(page.bundleId))throw new Error('页面分组标识无效。');
+        ids.add(page.id);
+        return {
+          id:page.id,
+          name:String(page.name||'未命名页面').trim().slice(0,100)||'未命名页面',
+          parentId:page.parentId||null,
+          alias:Boolean(page.alias),
+          bundleId:page.bundleId||null,
+          createdAt:typeof page.createdAt==='string'&&page.createdAt?page.createdAt:now,
+          updatedAt:typeof page.updatedAt==='string'&&page.updatedAt?page.updatedAt:now,
+          project:validateProject(page.project)
+        };
+      });
+      const pageMap=new Map(preparedPages.map(p=>[p.id,p]));
+      for(const page of preparedPages){
+        let cur=page;const seen=new Set([page.id]);
+        while(cur.parentId){
+          if(!ids.has(cur.parentId)||seen.has(cur.parentId))throw new Error('页面目录层级无效。');
+          seen.add(cur.parentId);cur=pageMap.get(cur.parentId);
+        }
+      }
+      const linkIds=new Set(),triggers=new Set();
+      const links=rawLinks.map(link=>{
+        const key=JSON.stringify([link.sourceId,link.elementId]);
+        if(!link||!idOK(link.id)||linkIds.has(link.id)||triggers.has(key)||!ids.has(link.sourceId)||!ids.has(link.targetId)||typeof link.elementId!=='string'||!link.elementId.trim()||link.elementId.length>200||typeof link.label!=='string'||link.label.length>100)throw new Error('页面交互关系包含无效或重复连接。');
+        linkIds.add(link.id);triggers.add(key);
+        return {id:link.id,sourceId:link.sourceId,targetId:link.targetId,elementId:link.elementId.trim(),label:link.label,kind:link.kind||'navigate'};
+      });
+      const bundles=rawBundles.filter(b=>b&&idOK(b.id)&&preparedPages.some(p=>p.bundleId===b.id)).map(b=>({
+        id:b.id,
+        name:String(b.name||'HTML 工程').slice(0,100),
+        entryId:ids.has(b.entryId)?b.entryId:preparedPages.find(p=>p.bundleId===b.id).id
+      }));
+      const bundleIds=new Set(bundles.map(b=>b.id));
+      const nodes=[];
+      for(const page of preparedPages){
+        const inBundle=page.bundleId&&bundleIds.has(page.bundleId);
+        const file=inBundle
+          ?path.join(this.directory,'bundles',page.bundleId,page.id+'.studio.json')
+          :path.join(this.directory,'pages',page.id+'.studio.json');
+        await atomicWrite(file,JSON.stringify(page.project,null,2),true);
+        nodes.push({
+          id:page.id,
+          name:page.name,
+          path:path.resolve(file),
+          parentId:page.parentId,
+          createdAt:page.createdAt,
+          updatedAt:page.updatedAt,
+          alias:page.alias,
+          ...(inBundle?{bundleId:page.bundleId}:{})
+        });
+      }
+      for(const bundle of bundles){
+        const src=(snapshot.bundleSources&&snapshot.bundleSources[bundle.id])||{};
+        await atomicWrite(path.join(this.directory,'bundles',bundle.id,'source.json'),JSON.stringify(src,null,2),true);
+      }
+      const projSources=(snapshot.sources&&typeof snapshot.sources==='object'&&!Array.isArray(snapshot.sources))?snapshot.sources:{};
+      const projSourcesFile=path.join(this.directory,'project-sources.json');
+      if(Object.keys(projSources).length>0||await fs.stat(projSourcesFile).then(()=>true).catch(()=>false)){
+        await atomicWrite(projSourcesFile,JSON.stringify(projSources,null,2),true);
+      }
+      const nextValue={version:1,nodes,links,...(bundles.length?{bundles}:{})};
+      await atomicWrite(this.file,JSON.stringify(nextValue,null,2),true);
+      return {pages:nodes.length,links:links.length};
+    });
+    this.queue=job;return job;
+  }
 }
 module.exports={PageLibrary};

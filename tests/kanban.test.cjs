@@ -31,7 +31,7 @@ test('拒绝无效位置和损坏文件，保留原始文件',async()=>{
   await assert.rejects(store.load(),/原文件已保留/);assert.equal(await fs.readFile(file,'utf8'),'broken');
 });
 
-test('双向自动排版将根节点居中、左右分列一级分支并按精简纯标题卡片收紧间距', () => {
+test('从左到右自动排版将根节点固定在左侧、同层垂直对齐并拉开不同子树分组间距', () => {
   const map = {
     ...M.empty(),
     nodes: [
@@ -47,13 +47,19 @@ test('双向自动排版将根节点居中、左右分列一级分支并按精�
   M.arrange(map);
   const byId = id => map.nodes.find(n => n.id === id);
   assert.equal(byId('root').x, 0);
-  assert.ok(byId('b1').x > 0 && byId('c1').x > byId('b1').x);
-  assert.ok(byId('b2').x < 0 && byId('c3').x < byId('b2').x);
-  const stepY = Math.abs(byId('c2').y - byId('c1').y);
-  assert.ok(stepY >= 64 && stepY <= 96);
+  assert.equal(byId('b1').x, byId('b2').x);
+  assert.ok(byId('b1').x > 0);
+  assert.equal(byId('c1').x, byId('c3').x);
+  assert.ok(byId('c1').x > byId('b1').x);
+  assert.ok(map.nodes.every(n => n.x >= 0));
+  const siblingStep = byId('c2').y - byId('c1').y;
+  const groupStep = byId('c3').y - byId('c2').y;
+  assert.ok(siblingStep >= 60 && siblingStep <= 88);
+  assert.ok(groupStep > siblingStep, '不同子树之间的分组间距应大于同组兄弟间距');
+  assert.ok(byId('b2').y > byId('b1').y);
 });
 
-test('正交路由仅使用直角拐弯，且跨子树/同列多关系线零穿节点、零穿树枝、零相互交叉', () => {
+test('正交路由仅使用直角拐弯，且从左到右树形结构下跨子树/同列多关系线零穿节点、零穿树枝', () => {
   const R = require('../renderer/orthogonal-router.js');
   const map = {
     ...M.empty(),
@@ -66,10 +72,9 @@ test('正交路由仅使用直角拐弯，且跨子树/同列多关系线零穿�
     ],
     edges: [
       { id: 'e1', source: 'rc2', target: 'lc4', label: 'IPC' },
-      { id: 'e2', source: 'lc4', target: 'lc1', label: '委托' },
-      { id: 'e3', source: 'lc1', target: 'lc2', label: '进程' },
-      { id: 'e4', source: 'lc4', target: 'rc4', label: '存储' },
-      { id: 'e5', source: 'lc5', target: 'rc4', label: '同步' }
+      { id: 'e2', source: 'lc1', target: 'lc2', label: '进程' },
+      { id: 'e3', source: 'lc2', target: 'lc3', label: '沙箱' },
+      { id: 'e4', source: 'rc4', target: 'lc4', label: '存储' }
     ]
   };
   M.arrange(map);

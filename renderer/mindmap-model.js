@@ -454,82 +454,38 @@
 
   function arrange(map) {
     const H_GAP = 286;
-    const BRANCH_GAP = 42;
-    const ROOT_GAP = 110;
-    const slotHeight = node => (String(node.name || '').length > 11 ? 82 : 68);
+    const SIBLING_GAP = 16;
+    const GROUP_GAP = 36;
+    const ROOT_GAP = 92;
+    const cardHeight = node => (String(node.name || '').length > 11 ? 66 : 48);
 
-    function subtreeWeight(node) {
+    function placeSubtree(node, depth, startY) {
+      node.x = depth * H_GAP;
       const kids = map.nodes.filter(n => n.parentId === node.id);
-      if (!kids.length || node.collapsed) return slotHeight(node);
-      return kids.reduce((sum, k) => sum + subtreeWeight(k), 0);
-    }
-
-    function placeSubtree(node, depth, side, startY) {
-      node.x = side * depth * H_GAP;
-      const kids = map.nodes.filter(n => n.parentId === node.id);
+      const h = cardHeight(node);
       if (!kids.length || node.collapsed) {
-        const h = slotHeight(node);
         node.y = Math.round(startY);
         return startY + h;
       }
       let cursorY = startY;
-      for (const kid of kids) {
-        cursorY = placeSubtree(kid, depth + 1, side, cursorY);
+      for (let i = 0; i < kids.length; i++) {
+        const kid = kids[i];
+        const prevHadKids = i > 0 && !kids[i - 1].collapsed && map.nodes.some(n => n.parentId === kids[i - 1].id);
+        const currHasKids = !kid.collapsed && map.nodes.some(n => n.parentId === kid.id);
+        if (i > 0) cursorY += (prevHadKids || currHasKids) ? GROUP_GAP : SIBLING_GAP;
+        cursorY = placeSubtree(kid, depth + 1, cursorY);
       }
-      node.y = Math.round((kids[0].y + kids.at(-1).y) / 2);
-      return Math.max(cursorY, node.y + slotHeight(node));
+      const topY = kids[0].y;
+      const bottomY = kids.at(-1).y + cardHeight(kids.at(-1));
+      node.y = Math.round((topY + bottomY - h) / 2);
+      return Math.max(cursorY, node.y + h);
     }
 
-    let rootOffsetY = 0;
+    let cursorY = 0;
     const roots = map.nodes.filter(n => !n.parentId);
-    for (const root of roots) {
-      root.x = 0;
-      const branches = map.nodes.filter(n => n.parentId === root.id);
-      if (!branches.length || root.collapsed) {
-        root.y = Math.round(rootOffsetY);
-        rootOffsetY += slotHeight(root) + ROOT_GAP;
-        continue;
-      }
-
-      const rightBranches = [];
-      const leftBranches = [];
-      let rightWeight = 0;
-      let leftWeight = 0;
-      for (const br of branches) {
-        const w = subtreeWeight(br) + BRANCH_GAP;
-        if (rightWeight <= leftWeight) {
-          rightBranches.push(br);
-          rightWeight += w;
-        } else {
-          leftBranches.push(br);
-          leftWeight += w;
-        }
-      }
-
-      const layoutSide = (list, side, baseTop) => {
-        let y = baseTop;
-        for (let i = 0; i < list.length; i++) {
-          y = placeSubtree(list[i], 1, side, y);
-          if (i < list.length - 1) y += BRANCH_GAP;
-        }
-        return y;
-      };
-
-      const totalHeight = Math.max(rightWeight, leftWeight, slotHeight(root)) - BRANCH_GAP;
-      const rightSpan = Math.max(0, rightWeight - BRANCH_GAP);
-      const leftSpan = Math.max(0, leftWeight - BRANCH_GAP);
-
-      const rightTop = rootOffsetY + Math.max(0, (totalHeight - rightSpan) / 2);
-      const leftTop = rootOffsetY + Math.max(0, (totalHeight - leftSpan) / 2);
-
-      if (rightBranches.length) layoutSide(rightBranches, 1, rightTop);
-      if (leftBranches.length) layoutSide(leftBranches, -1, leftTop);
-
-      const allPlaced = [...rightBranches, ...leftBranches];
-      const minCenter = Math.min(...allPlaced.map(b => b.y));
-      const maxCenter = Math.max(...allPlaced.map(b => b.y));
-      root.y = Math.round((minCenter + maxCenter) / 2);
-      rootOffsetY += Math.max(totalHeight, slotHeight(root)) + ROOT_GAP;
+    for (let i = 0; i < roots.length; i++) {
+      if (i > 0) cursorY += ROOT_GAP;
+      cursorY = placeSubtree(roots[i], 0, cursorY);
     }
   }
 

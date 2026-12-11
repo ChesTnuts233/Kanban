@@ -3,12 +3,19 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const LIMIT = 30 * 1024 * 1024;
 
-async function atomicWrite(file, text, backup = false) {
+async function atomicWrite(file, content, backup = false) {
   await fs.mkdir(path.dirname(file), { recursive: true });
   const temp = file + '.' + crypto.randomUUID() + '.tmp';
   try {
     const handle = await fs.open(temp, 'wx');
-    try { await handle.writeFile(text, 'utf8'); await handle.sync(); } finally { await handle.close(); }
+    try {
+      if (Buffer.isBuffer(content) || content instanceof Uint8Array) {
+        await handle.writeFile(content);
+      } else {
+        await handle.writeFile(String(content), 'utf8');
+      }
+      await handle.sync();
+    } finally { await handle.close(); }
     if (backup) {
       try { await fs.copyFile(file, file + '.bak'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
     }

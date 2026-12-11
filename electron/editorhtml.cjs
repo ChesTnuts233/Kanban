@@ -64,12 +64,12 @@ function encode(input) {
   if(zipped.length>MAX_ZIP)throw new Error('工程压缩包超过 64 MB。');
   return zipped;
 }
-function inspectZip(data) {
+function inspectZip(data, maxEntries = 1500) {
   const b=Buffer.from(data);if(b.length<22||b.length>MAX_ZIP)throw new Error('工程压缩包大小无效。');
   let end=-1;for(let i=b.length-22;i>=Math.max(0,b.length-65557);i--)if(b.readUInt32LE(i)===0x06054b50&&i+22+b.readUInt16LE(i+20)===b.length){end=i;break;}
   if(end<0||b.readUInt16LE(end+4)||b.readUInt16LE(end+6))throw new Error('不是完整的单卷 ZIP 工程。');
   const count=b.readUInt16LE(end+10);let pos=b.readUInt32LE(end+16),total=0;const names=new Set();
-  if(count<1||count>1500||b.readUInt16LE(end+8)!==count||pos+b.readUInt32LE(end+12)!==end)throw new Error('ZIP 工程目录无效。');
+  if(count<1||count>maxEntries||b.readUInt16LE(end+8)!==count||pos+b.readUInt32LE(end+12)!==end)throw new Error('ZIP 工程目录无效。');
   for(let i=0;i<count;i++){
     if(pos+46>end||b.readUInt32LE(pos)!==0x02014b50)throw new Error('ZIP 工程目录损坏。');
     const flags=b.readUInt16LE(pos+8),method=b.readUInt16LE(pos+10),size=b.readUInt32LE(pos+24),nameLength=b.readUInt16LE(pos+28),length=46+nameLength+b.readUInt16LE(pos+30)+b.readUInt16LE(pos+32);
@@ -101,4 +101,4 @@ function decode(data) {
   const result=normalize({...manifest,nodes,links:json('relations.json'),sources});
   return {...result,nodes:result.nodes.map((node,index)=>({...node,html:nodes[index].html}))};
 }
-module.exports={encode,decode,validateGraph,MAX_ZIP};
+module.exports={encode,decode,validateGraph,inspectZip,idOK,pathOK,MAX_ZIP,MAX_TOTAL,MAX_FILE};
