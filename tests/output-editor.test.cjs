@@ -1,7 +1,19 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
 const path = require('node:path');
-const { openPage, openNodeHtml } = require('../electron/output-editor.cjs');
+const {
+  detectHubFromRepoLayout,
+  resolveHubRuntime,
+  ensureHubRunning,
+  cli,
+  openPage,
+  openNodeHtml,
+  openEditorAction,
+  renderItemsViaHub
+} = require('../electron/output-editor.cjs');
+const { PageLibrary } = require('../electron/library.cjs');
 const { projectToHtml, BrowserPreview } = require('../electron/browser-preview.cjs');
 const M = require('../renderer/mindmap-model.js');
 
@@ -248,4 +260,233 @@ test('统一思维导图节点内嵌三段式 AI 结构、任意分支连线与�
   });
   assert.equal(multiSubnodeValidated.nodes[0].ai.inputs.length, 4);
   assert.equal(multiSubnodeValidated.nodes[0].ai.inputs[3].name, 'hub.tool.toml');
+});
+
+test('本机 HUB 未启动时优先自动拉起 HUB 桌面端，桌面端异常时回退 hub start 并去重并发启动', async t => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'kanban-hub-autostart-'));
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }));
+
+  const targetDir = path.join(tmpRoot, 'HUB', 'target');
+  const binDir = path.join(targetDir, 'c04-target', 'debug');
+  const hubHome = path.join(targetDir, 'local-debug', 'home');
+  const repoDir = path.join(hubHome, 'repos', 'dev.kanban.app');
+  await fs.mkdir(binDir, { recursive: true });
+  await fs.mkdir(repoDir, { recursive: true });
+
+  const isWin = process.platform === 'win32';
+  const hubExe = path.join(binDir, isWin ? 'hub.exe' : 'hub');
+  const hubdExe = path.join(binDir, isWin ? 'hubd.exe' : 'hubd');
+  const hubAppExe = path.join(binDir, isWin ? 'hub-app.exe' : 'hub-app');
+  for (const file of [hubExe, hubdExe, hubAppExe]) {
+    await fs.writeFile(file, '#!/bin/sh\n', { mode: 0o755 });
+  }
+
+  const detected = detectHubFromRepoLayout(repoDir, process.platform);
+  assert.equal(detected.executable, hubExe);
+  assert.equal(detected.appExecutable, hubAppExe);
+  assert.equal(detected.hubHome, hubHome);
+
+  // 独立打包应用通过 --user-data-dir 指向 <HUB_HOME>/userdata/... 或 macOS LaunchServices 发现本机 HUB.app
+  const packagedAppAsar = path.join(tmpRoot, 'StandaloneBuild', 'Kanban.app', 'Contents', 'Resources', 'app.asar');
+  const customUserData = path.join(hubHome, 'userdata', 'dev.kanban.app', 'release', 'CustomProfile');
+  const viaUserData = detectHubFromRepoLayout(packagedAppAsar, process.platform, [customUserData]);
+  assert.equal(viaUserData.executable, hubExe);
+  assert.equal(viaUserData.hubHome, hubHome);
+
+  const macDebugBundle = path.join(targetDir, 'local-debug', 'HUB-Debug.app');
+  const macBundleBinDir = path.join(macDebugBundle, 'Contents', 'MacOS');
+  await fs.mkdir(macBundleBinDir, { recursive: true });
+  for (const name of ['hub', 'hubd', 'hub-app']) {
+    await fs.writeFile(path.join(macBundleBinDir, name), '#!/bin/sh\n', { mode: 0o755 });
+  }
+  const viaBundleLookup = await resolveHubRuntime({
+    env: { PATH: '' },
+    platform: 'darwin',
+    homedir: path.join(tmpRoot, 'empty-home'),
+    projectRoot: packagedAppAsar,
+    configFiles: [],
+    mdfindFn: () => macDebugBundle + '\n'
+  });
+  assert.equal(viaBundleLookup.executable, path.join(macBundleBinDir, 'hub'));
+  assert.equal(viaBundleLookup.appExecutable, path.join(macBundleBinDir, 'hub-app'));
+  assert.equal(viaBundleLookup.hubHome, hubHome);
+
+  const runtime = await resolveHubRuntime({
+    env: {
+      PATH: process.env.PATH || '',
+      ELECTRON_RUN_AS_NODE: '1',
+      HUB_TOKEN: 'leaked-token',
+      STUDIO_TOOL_ROLE: 'kanban'
+    },
+    projectRoot: repoDir,
+    configFiles: []
+  });
+  const expectedAppExe = process.platform === 'darwin'
+    ? path.join(macBundleBinDir, 'hub-app')
+    : hubAppExe;
+  assert.equal(runtime.executable, hubExe);
+  assert.equal(runtime.appExecutable, expectedAppExe);
+  assert.equal(runtime.hubHome, hubHome);
+  assert.equal(runtime.env.HUB_HOME, hubHome);
+  assert.equal(runtime.env.ELECTRON_RUN_AS_NODE, undefined);
+  assert.equal(runtime.env.HUB_TOKEN, undefined);
+  assert.equal(runtime.env.STUDIO_TOOL_ROLE, undefined);
+
+  // 1. 桌面端可用：并发调用只拉起一次 hub-app，就绪后自动执行 capability 调用
+  let running = false;
+  let spawnCount = 0;
+  const statuses = [];
+  const execCalls = [];
+  const spawnFn = (exe, args) => {
+    spawnCount++;
+    assert.equal(exe, expectedAppExe);
+    assert.deepEqual(args, ['--hub-home', hubHome]);
+    setTimeout(() => { running = true; }, 15);
+    return { on() {}, unref() {} };
+  };
+  const execFileFn = async (_exe, args) => {
+    execCalls.push(args);
+    if (args[0] === 'status') {
+      return { stdout: JSON.stringify({ running }) };
+    }
+    if (args[0] === 'call') {
+      assert.equal(running, true);
+      return { stdout: JSON.stringify({ status: 'ready', path: null, documentId: 'doc-1' }) };
+    }
+    throw new Error('unexpected args: ' + args.join(' '));
+  };
+
+  const [invA, invB] = await Promise.all([
+    cli({ runtime, execFileFn, spawnFn, pollIntervalMs: 5, onStatus: (stage, meta) => statuses.push([stage, meta?.method || null]) }),
+    cli({ runtime, execFileFn, spawnFn, pollIntervalMs: 5 })
+  ]);
+  assert.equal(spawnCount, 1);
+  assert.deepEqual(statuses, [['starting', null], ['started', 'app']]);
+  const callRes = await invA('dev.kanban.editor.open', { action: 'new', name: '架构页' });
+  assert.equal(callRes.status, 'ready');
+  assert.ok(invB);
+
+  // 2. 桌面端立即退出或不可用：自动回退到 hub start --json 启动守护进程
+  running = false;
+  const fallbackStatuses = [];
+  let startCliCount = 0;
+  const failingSpawn = () => {
+    const handlers = {};
+    setTimeout(() => handlers.exit?.(1), 2);
+    return {
+      on(ev, cb) { handlers[ev] = cb; },
+      unref() {}
+    };
+  };
+  const fallbackExec = async (_exe, args) => {
+    if (args[0] === 'status') return { stdout: JSON.stringify({ running }) };
+    if (args[0] === 'start') {
+      startCliCount++;
+      running = true;
+      return { stdout: JSON.stringify({ ok: true, running: true }) };
+    }
+    throw new Error('unexpected args: ' + args.join(' '));
+  };
+  const bootRes = await ensureHubRunning(
+    { ...runtime, hubHome: path.join(tmpRoot, 'fallback-home') },
+    {
+      execFileFn: fallbackExec,
+      spawnFn: failingSpawn,
+      pollIntervalMs: 5,
+      appWaitMs: 100,
+      onStatus: (stage, meta) => fallbackStatuses.push([stage, meta?.method || null])
+    }
+  );
+  assert.deepEqual(bootRes, { started: true, method: 'cli' });
+  assert.equal(startCliCount, 1);
+  assert.deepEqual(fallbackStatuses, [['starting', null], ['started', 'cli']]);
+});
+
+test('独立模式新建页面、打开文件、断线重连与快照渲染均通过本机 HUB 完成并同步本地目录', async t => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'kanban-editor-actions-'));
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }));
+
+  const localLibDir = path.join(tmpRoot, 'kanban-userdata');
+  const remoteEditorPagesDir = path.join(tmpRoot, 'hub-editor-pages');
+  const hubHome = path.join(tmpRoot, 'hub-home');
+  await fs.mkdir(localLibDir, { recursive: true });
+  await fs.mkdir(remoteEditorPagesDir, { recursive: true });
+  const library = new PageLibrary(localLibDir);
+
+  const createdPagePath = path.join(remoteEditorPagesDir, 'created-by-editor.studio.json');
+  const createdProject = {
+    format: 'html-studio-v2',
+    name: '自动拉起新建页',
+    data: { pages: [{ component: { tagName: 'body', components: '<main><h1>Hello HUB</h1></main>' } }] },
+    js: '',
+    activity: []
+  };
+  await fs.writeFile(createdPagePath, JSON.stringify(createdProject, null, 2), 'utf8');
+
+  // 1. action: 'new' 在独立模式下经本机 HUB 创建页面后，自动登记进 Kanban 本地 PageLibrary
+  const newRes = await openEditorAction(
+    { action: 'new', name: '自动拉起新建页' },
+    {
+      library,
+      cliFactory: async () => async (cap, input) => {
+        assert.equal(cap, 'dev.kanban.editor.open');
+        assert.deepEqual(input, { action: 'new', name: '自动拉起新建页' });
+        return { status: 'ready', path: createdPagePath, documentId: 'doc-new' };
+      }
+    }
+  );
+  assert.equal(newRes.status, 'ready');
+  assert.ok(newRes.pageId);
+  const listed = await library.list();
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].id, newRes.pageId);
+  assert.equal(listed[0].name, '自动拉起新建页');
+
+  // 2. HUB 模式连接断开后（reconnectCli: true），点击节点可经本机 HUB CLI 重新拉起并打开编辑器
+  let browserCount = 0;
+  const reconnected = await openNodeHtml(listed[0], {
+    hubMode: true,
+    connected: false,
+    reconnectCli: true,
+    cliFactory: async () => async (cap, input) => {
+      if (cap === 'dev.kanban.app.library') return { id: 'hub-re-1', path: input.args[0] };
+      if (cap === 'dev.kanban.editor.open') return { status: 'ready', path: createdPagePath, documentId: 'doc-re' };
+      throw new Error('unexpected ' + cap);
+    },
+    openBrowser: async () => { browserCount++; return { url: 'http://127.0.0.1:1/x' }; }
+  });
+  assert.equal(reconnected.mode, 'editor');
+  assert.equal(browserCount, 0);
+
+  // 3. 独立模式快照渲染自动解析 <HUB_HOME>/cache/tools/dev.kanban.app/<run_source>/exchange 并清理临时文件
+  const fakeRuntime = { executable: '/fake/hub', hubHome, env: {} };
+  const expectedExchangeDir = path.join(hubHome, 'cache', 'tools', 'dev.kanban.app', 'dev', 'exchange');
+  const renderedItems = await renderItemsViaHub(
+    [{ id: listed[0].id, project: createdProject }],
+    {
+      execFileFn: async (_exe, args) => {
+        assert.deepEqual(args, ['list', '--json']);
+        return { stdout: JSON.stringify([{ id: 'dev.kanban.editor', run_source: 'dev' }]) };
+      },
+      cliFactory: async () => {
+        const invoke = async (cap, input) => {
+          assert.equal(cap, 'dev.kanban.editor.render');
+          assert.equal(path.dirname(input.jobPath), expectedExchangeDir);
+          const job = JSON.parse(await fs.readFile(input.jobPath, 'utf8'));
+          const resultPath = input.jobPath + '.result.json';
+          await fs.writeFile(
+            resultPath,
+            JSON.stringify({ items: job.items.map(it => ({ id: it.id, page: { html: '<h1>Rendered</h1>', css: '', js: '' } })) }),
+            'utf8'
+          );
+          return { resultPath };
+        };
+        invoke.runtime = fakeRuntime;
+        return invoke;
+      }
+    }
+  );
+  assert.equal(renderedItems.length, 1);
+  assert.equal(renderedItems[0].page.html, '<h1>Rendered</h1>');
+  assert.deepEqual(await fs.readdir(expectedExchangeDir), []);
 });

@@ -443,7 +443,7 @@ const path = require('node:path');
     assert.match(previewHtml, /<h1>AI 更新发布页<\/h1>/);
     assert.doesNotMatch(previewHtml, /evil\(\)/);
 
-    // 模拟本机 HUB 可用时：双击同一节点优先经 HUB 中转到 HTML Editor，不再回退浏览器
+    // 即使本机 HUB 可用：双击同一节点依然直接打开生成的 HTML 页面（不误弹 HTML 编辑器）；显式点击「打开 HTML 编辑器」才经 HUB 打开编辑页
     const outputEditorModPath = path.join(root, 'electron/output-editor.cjs');
     await app.evaluate((_electron, modPath) => {
       const bridge = process.mainModule.require(modPath);
@@ -459,18 +459,23 @@ const path = require('node:path');
     try {
       await card(archId).dblclick();
       await idle();
+      assert.equal((await app.evaluate(() => globalThis.__hubInvocations)).length, 0);
+      assert.equal((await app.evaluate(() => globalThis.__openedExternalUrls)).length, 2);
+
+      await context(card(archId), '打开 HTML 编辑器');
+      await idle();
       const hubInvocations = await app.evaluate(() => globalThis.__hubInvocations);
       assert.equal(hubInvocations.length, 2);
       assert.equal(hubInvocations[0][0], 'dev.kanban.app.library');
       assert.equal(hubInvocations[1][0], 'dev.kanban.editor.open');
-      assert.equal((await app.evaluate(() => globalThis.__openedExternalUrls)).length, 1);
+      assert.equal((await app.evaluate(() => globalThis.__openedExternalUrls)).length, 2);
     } finally {
       await app.evaluate((_electron, modPath) => {
         const bridge = process.mainModule.require(modPath);
         if (bridge && globalThis.__origCli) bridge.cli = globalThis.__origCli;
       }, outputEditorModPath);
     }
-    console.log('PASS 双击已生成 HTML 的节点默认经 HUB 打开 HTML Editor，无 HUB 时回退默认浏览器渲染完整 HTML');
+    console.log('PASS 双击已生成 HTML 的节点始终直接打开生成的 HTML 页面，显式点击打开 HTML 编辑器才经 HUB 打开编辑页面');
 
     // 6. 双击「模型工作时改名规格」节点，在工作台内直接运行生成 Markdown 文档与节点简介并预览导出
     await card(specId).dblclick();
@@ -683,6 +688,14 @@ const path = require('node:path');
         }),
         'utf8'
       );
+      // Finder 交付的文件应进入同一套工程载入流程，并同步画布及标题。
+      if (process.platform === 'darwin') {
+        await appB.evaluate(({ app }, file) => {
+          app.emit('open-file', { preventDefault() {} }, file);
+        }, legacyJsonFile);
+        await pageB.waitForFunction(file => window.kanban.projectFile() === file, legacyJsonFile);
+        assert.equal((await pageB.evaluate(() => window.kanban.state())).nodes[0].id, 'leg-1');
+      }
       const legacyOpened = await pageB.evaluate(p => window.studio.projectOpen({ filePath: p }), legacyJsonFile);
       assert.equal(legacyOpened.ok && legacyOpened.data.kind === 'legacy-json', true);
 
@@ -736,6 +749,67 @@ const path = require('node:path');
       console.log('PASS 单一 .kanban 工程文件全量保存并在全新空白离线环境无损恢复导图、多输入子节点、Markdown、HTML 工程与页面跳转关系');
     } finally {
       await appB?.close().catch(() => {});
+    }
+
+    // 9. 本机存在未启动的 HUB 时：在独立模式下点击「打开 HTML 编辑器」自动拉起本机 HUB、创建并回绑节点 HTML 页面
+    {
+      const mockHubDir = path.join(userData, 'mock-hub');
+      const mockHubHome = path.join(mockHubDir, 'home');
+      const mockStateFile = path.join(mockHubDir, 'hub-running.json');
+      const mockCreatedPage = path.join(mockHubDir, 'auto-started-page.studio.json');
+      await fs.mkdir(mockHubHome, { recursive: true });
+
+      const mockScriptJs = path.join(mockHubDir, 'mock-hub-cli.cjs');
+      await fs.writeFile(mockScriptJs, [
+        "const fs = require('node:fs');",
+        `const stateFile = ${JSON.stringify(mockStateFile)};`,
+        `const createdPage = ${JSON.stringify(mockCreatedPage)};`,
+        "const args = process.argv.slice(2);",
+        "const isRunning = () => { try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')).running === true; } catch { return false; } };",
+        "if (args[0] === 'status') {",
+        "  process.stdout.write(JSON.stringify({ running: isRunning() }));",
+        "  process.exit(0);",
+        "}",
+        "if (args[0] === 'start') {",
+        "  fs.writeFileSync(stateFile, JSON.stringify({ running: true, startedBy: 'cli' }));",
+        "  process.stdout.write(JSON.stringify({ ok: true, running: true }));",
+        "  process.exit(0);",
+        "}",
+        "if (args[0] === 'call') {",
+        "  if (!isRunning()) { process.stderr.write(JSON.stringify({ ok: false, error: 'HUB 未启动' })); process.exit(1); }",
+        "  const cap = args[1];",
+        "  const idx = args.indexOf('--input');",
+        "  const input = idx >= 0 ? JSON.parse(args[idx + 1]) : {};",
+        "  if (cap === 'dev.kanban.editor.open') {",
+        "    const proj = { format: 'html-studio-v2', name: input.name || '自动拉起页', data: { pages: [{ component: { tagName: 'body', components: '<section><h1>Auto HUB Editor</h1></section>' } }] }, js: '', activity: [] };",
+        "    fs.writeFileSync(createdPage, JSON.stringify(proj, null, 2));",
+        "    process.stdout.write(JSON.stringify({ status: 'ready', path: createdPage, documentId: 'doc-auto-1' }));",
+        "    process.exit(0);",
+        "  }",
+        "}",
+        "process.stderr.write('unexpected mock hub args: ' + args.join(' '));",
+        "process.exit(2);"
+      ].join('\n'), 'utf8');
+
+      await fs.writeFile(
+        path.join(userData, 'editor-hub.json'),
+        JSON.stringify({ executable: mockScriptJs, hubHome: mockHubHome }, null, 2),
+        'utf8'
+      );
+
+      // 确认初始状态 HUB 未运行；对尚无 pageId 的 specId 右键点击「打开 HTML 编辑器」应自动启动 HUB 并绑定新页面
+      assert.equal(await fs.stat(mockStateFile).then(() => true).catch(() => false), false);
+      await context(card(specId), '打开 HTML 编辑器');
+      await idle();
+
+      const startedState = JSON.parse(await fs.readFile(mockStateFile, 'utf8'));
+      assert.equal(startedState.running, true);
+      const updatedSpecNode = (await state()).nodes.find(n => n.id === specId);
+      assert.ok(updatedSpecNode.pageId, '自动启动本机 HUB 后应将新建的 HTML 页面回绑到当前导图节点');
+      const consoleLogText = await page.locator('#console-rows').textContent();
+      assert.match(consoleLogText, /检测到本机 HUB 未启动，正在自动启动 HUB/);
+      assert.match(consoleLogText, /本机 HUB 已启动/);
+      console.log('PASS 独立模式下检测到本机 HUB 未启动时自动拉起 HUB 并打开 HTML 编辑器回绑节点成功');
     }
 
     assert.deepEqual(errors, []);

@@ -74,6 +74,21 @@
       "category": "public.app-category.productivity",
       "icon": "assets/icon.icns",
       "minimumSystemVersion": "12.0",
+      "extendInfo": {
+        "UTExportedTypeDeclarations": [{
+          "UTTypeIdentifier": "dev.kanban.app.project",
+          "UTTypeDescription": "Kanban Project",
+          "UTTypeConformsTo": ["public.data"],
+          "UTTypeTagSpecification": { "public.filename-extension": ["kanban"] }
+        }],
+        "CFBundleDocumentTypes": [{
+          "CFBundleTypeName": "Kanban Project",
+          "CFBundleTypeRole": "Editor",
+          "LSHandlerRank": "Owner",
+          "LSItemContentTypes": ["dev.kanban.app.project"],
+          "CFBundleTypeExtensions": ["kanban"]
+        }]
+      },
       "hardenedRuntime": true,
       "entitlements": "assets/entitlements.mac.plist",
       "entitlementsInherit": "assets/entitlements.mac.plist",

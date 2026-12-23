@@ -22,6 +22,12 @@ const indexPath=path.join(__dirname,'../renderer/kanban.html');
 const appIconPath=path.join(__dirname,'../assets/'+(app.isPackaged?'icon':'icon-debug')+(process.platform==='win32'?'.ico':'.png'));
 let library, mindmap, aiProviders, browserPreview, mainWindow, previewSessionReady=false, quitting=false, desktopReady=false;
 let currentLocale = I18n.DEFAULT_LOCALE, currentProjectFile = null, settingsQueue = Promise.resolve();
+// Finder 可能在 Electron 就绪前发送路径。只有主进程能提供待打开的工程。
+let pendingFinderFile = null;
+let canvasReady = false;
+function notifyFinderOpen() {
+  if (canvasReady && pendingFinderFile) mainWindow?.webContents.send('kanban:menu', 'open-finder-project');
+}
 const uiSettingsFile = () => path.join(app.getPath('userData'), 'ui-settings.json');
 const tr = (key, params) => I18n.translate(currentLocale, key, params);
 function projectFileMeta() {
@@ -83,16 +89,24 @@ const allowedMethods = new Set(['list','links','find','register','rename','move'
 function trusted(event) { return event.sender === mainWindow?.webContents && event.senderFrame?.url === pathToFileURL(indexPath).href; }
 function handle(name,fn) { ipcMain.handle(name,async(event,...args)=>{if(!trusted(event))return {ok:false,error:'无权执行此操作'};try{return {ok:true,data:await fn(...args)};}catch(error){return {ok:false,error:error.message};}}); }
 function refresh() { mainWindow?.webContents.send('kanban:changed'); }
+function notifyHubStatus(stage) {
+  if (stage === 'starting' || stage === 'started') {
+    mainWindow?.webContents.send('kanban:hub-status', { stage });
+  }
+}
 async function renderItems(items) {
-  if (!hubMode || !process.connected) throw new Error('当前为独立思维导图模式，连接 HUB 后才可生成 HTML 页面快照。');
-  const file=path.join(process.env.STUDIO_EXCHANGE,crypto.randomUUID()+'.job.json');
-  const resultPath=file+'.result.json';
-  await atomicWrite(file,JSON.stringify({items}));
-  try {
-    const result=await channel.call('invoke',{capability:'dev.kanban.editor.render',input:{jobPath:file}});
-    if(result.resultPath!==resultPath)throw new Error('页面快照返回了意外路径');
-    return JSON.parse(await fs.readFile(resultPath,'utf8')).items;
-  } finally { await fs.unlink(file).catch(()=>{}); await fs.unlink(resultPath).catch(()=>{}); }
+  if (hubMode && process.connected) {
+    const file=path.join(process.env.STUDIO_EXCHANGE,crypto.randomUUID()+'.job.json');
+    const resultPath=file+'.result.json';
+    await atomicWrite(file,JSON.stringify({items}));
+    try {
+      const result=await channel.call('invoke',{capability:'dev.kanban.editor.render',input:{jobPath:file}});
+      if(result.resultPath!==resultPath)throw new Error('页面快照返回了意外路径');
+      return JSON.parse(await fs.readFile(resultPath,'utf8')).items;
+    } finally { await fs.unlink(file).catch(()=>{}); await fs.unlink(resultPath).catch(()=>{}); }
+  }
+  const bridge=require('./output-editor.cjs');
+  return bridge.renderItemsViaHub(items,{onStatus:notifyHubStatus,userDataDir:app.getPath('userData')});
 }
 if (hubMode) {
   channel.handle('library',async ({input})=>{
@@ -287,9 +301,13 @@ function installKanbanHandlers() {
     };
   }
 
-  async function openKanbanProject({ filePath = null } = {}) {
+  async function openKanbanProject({ filePath = null, fromFinder = false } = {}) {
     let file = null;
-    if (process.env.STUDIO_TEST_USER_DATA && typeof filePath === 'string' && path.isAbsolute(filePath)) {
+    if (fromFinder) {
+      file = pendingFinderFile;
+      pendingFinderFile = null;
+      if (!file) return null;
+    } else if (process.env.STUDIO_TEST_USER_DATA && typeof filePath === 'string' && path.isAbsolute(filePath)) {
       file = filePath;
     } else {
       const result = await dialog.showOpenDialog(mainWindow, {
@@ -306,6 +324,18 @@ function installKanbanHandlers() {
       throw new Error('工程文件无效或超过 64 MB。');
     }
     const decoded = kanbanArchive.decodeKanbanFile(await fs.readFile(resolvedFile));
+    if (fromFinder) {
+      const current = await mindmap.read();
+      if (current.nodes.length) {
+        if (resolvedFile === currentProjectFile && (await fs.stat(mindmap.file)).mtimeMs >= stat.mtimeMs) return null;
+        const { response } = await dialog.showMessageBox(mainWindow, {
+          type: 'question', title: tr('dlg.openProjectTitle'),
+          message: tr('dlg.replaceCanvas', { name: path.basename(resolvedFile) }),
+          buttons: [tr('dlg.cancel'), tr('dlg.openProjectTitle')], cancelId: 0, defaultId: 0
+        });
+        if (response !== 1) return null;
+      }
+    }
     if (decoded.kind === 'archive') {
       await library.replaceWorkspace(decoded);
       const savedDoc = await mindmap.replace(decoded.mindmap);
@@ -391,18 +421,34 @@ function installKanbanHandlers() {
     else if (action !== 'state') throw new Error('无效的窗口操作');
     return {maximized:Boolean(mainWindow?.isMaximized() || mainWindow?.isFullScreen()), version:app.getVersion()};
   });
-  handle('kanban:ready',()=>hubMode ? channel.call('ready',{}) : {standalone:true});
+  handle('kanban:ready', () => {
+    if (hubMode) return channel.call('ready', {});
+    canvasReady = true;
+    notifyFinderOpen();
+    return {standalone:true};
+  });
   handle('kanban:render',renderItems);
   handle('kanban:snapshot',async id=>{const node=await library.find(id);return (await renderItems([{id,project:(await readProject(node.path)).project}]))[0].page;});
+  handle('kanban:open-html',async input=>{
+    const pageId=typeof input==='string'?input:input?.nodeId;
+    const pageNode=await library.find(pageId);
+    await readProject(pageNode.path);
+    const url=await browserPreview.urlFor(pageNode.id);
+    await shell.openExternal(url);
+    return {status:'ready',mode:'browser',url,name:pageNode.name};
+  });
   handle('kanban:open-editor',async input=>{
+    const bridge=require('./output-editor.cjs');
     if(input?.action==='open'){
       const pageNode=await library.find(input.nodeId);
       if(input.fallbackBrowser){
         await readProject(pageNode.path);
-        const bridge=require('./output-editor.cjs');
         return bridge.openNodeHtml(pageNode,{
           hubMode,
           connected:Boolean(process.connected),
+          reconnectCli:true,
+          userDataDir:app.getPath('userData'),
+          onStatus:notifyHubStatus,
           invokeHub:async payload=>{
             const result=await channel.call('invoke',{capability:'dev.kanban.editor.open',input:payload});
             refresh();
@@ -415,12 +461,17 @@ function installKanbanHandlers() {
           }
         });
       }
-      if(!hubMode){
-        const bridge=require('./output-editor.cjs');
-        return bridge.openPage(pageNode,await bridge.cli());
+      if(!hubMode||!process.connected){
+        const result=await bridge.openEditorAction(input,{library,readProject,onStatus:notifyHubStatus});
+        refresh();
+        return result;
       }
     }
-    if(!hubMode||!process.connected)throw new Error('当前为独立思维导图模式，连接 HUB 后即可打开 HTML 编辑器。');
+    if(!hubMode||!process.connected){
+      const result=await bridge.openEditorAction(input,{library,readProject,onStatus:notifyHubStatus});
+      refresh();
+      return result;
+    }
     const result=await channel.call('invoke',{capability:'dev.kanban.editor.open',input});refresh();return result;
   });
   // 下列归档与目录接口由 Kanban 独占；它只保存页面数据，不解释 GrapesJS 模型。
@@ -436,7 +487,7 @@ async function createKanbanWindow() {
   for (const event of ['maximize','unmaximize','enter-full-screen','leave-full-screen']) mainWindow.on(event, () => mainWindow?.webContents.send('kanban:window-state',{maximized:Boolean(mainWindow?.isMaximized() || mainWindow?.isFullScreen())}));
   mainWindow.webContents.setWindowOpenHandler(()=>({action:'deny'}));
   mainWindow.webContents.on('will-navigate',event=>event.preventDefault());
-  mainWindow.on('closed',()=>{for(const win of previews)win.close();mainWindow=null;});
+  mainWindow.on('closed',()=>{canvasReady=false;for(const win of previews)win.close();mainWindow=null;});
   await mainWindow.loadFile(indexPath);
   if (!hubMode && !process.env.STUDIO_TEST_USER_DATA) mainWindow.show();
   if (debugMode) {
@@ -456,7 +507,12 @@ else {
   browserPreview=new BrowserPreview(async pageId=>{
     const pageNode=await library.find(pageId);
     const {project}=await readProject(pageNode.path);
-    return projectToHtml(project,pageNode.name);
+    const html=projectToHtml(project,pageNode.name);
+    const outgoing=(await library.links()).filter(l=>l.sourceId===pageId);
+    if(!outgoing.length)return html;
+    const routes=JSON.stringify(outgoing.map(({elementId,targetId})=>({elementId,targetId}))).replace(/</g,'\\u003c');
+    const navScript='<script>(()=>{const routes='+routes+';window.addEventListener("click",e=>{let el=e.target;while(el&&el.nodeType===1){const r=routes.find(x=>x.elementId===el.id);if(r){if(el.disabled||el.getAttribute("aria-disabled")==="true")return;e.preventDefault();location.href=encodeURIComponent(r.targetId);return;}el=el.parentElement;}},true);})();</script>';
+    return html.replace('</head>',()=>navScript+'</head>');
   });
   app.on('will-quit',()=>{browserPreview?.stop().catch(()=>{});});
   const activate = () => {
@@ -465,6 +521,13 @@ else {
     else { if (mainWindow.isMinimized()) mainWindow.restore(); mainWindow.show(); mainWindow.focus(); }
   };
   if (!hubMode) {
+    app.on('open-file', (event, file) => {
+      if (!path.isAbsolute(file) || path.extname(file).toLowerCase() !== '.kanban') return;
+      event.preventDefault();
+      pendingFinderFile = path.resolve(file);
+      activate();
+      notifyFinderOpen();
+    });
     app.on('second-instance', activate);
     app.on('activate', () => { if (app.isReady()) activate(); });
     app.on('before-quit', () => { quitting = true; });

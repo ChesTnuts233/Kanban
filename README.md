@@ -38,6 +38,8 @@ OpenCode 在独立的临时目录运行，不加载工程配置或第三方插�
 
 ### macOS / Linux（Shell / Finder 双击启动）
 
+macOS 独立版支持从 Finder 双击 `.kanban` 工程，或通过「打开方式 → Kanban」载入。
+
 - Finder 双击 `Start-Kanban-Debug.command`，或在终端执行：
 
 ```sh

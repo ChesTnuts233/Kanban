@@ -517,7 +517,7 @@
         if (e.target.closest('.port,.fold') || busy) return;
         e.preventDefault();
         choose(n.id);
-        if (n.pageId) openHtml(n.id);
+        if (n.pageId) openGeneratedHtml(n.id);
         else openWorkbench(n.id);
       };
       nodeLayer.append(card);
@@ -915,6 +915,7 @@
     $('wb-md-controls').hidden = isHtml;
     $('wb-out-html').hidden = !isHtml;
     $('wb-html-controls').hidden = !isHtml;
+    if ($('wb-open-html-preview')) $('wb-open-html-preview').hidden = !hasPageId;
     $('wb-html-status').textContent = hasPageId ? t('wb.htmlStatusLinked') : t('wb.htmlStatusEmpty');
     syncWbRunButtonState(wbState?.id, hasPageId);
   }
@@ -1150,10 +1151,32 @@
     if (res?.exported) toast(t('toast.mdExported', { path: res.path }));
   });
 
+  if ($('wb-open-html-preview')) {
+    $('wb-open-html-preview').onclick = () => {
+      if (!wbState) return;
+      const stateRef = wbState;
+      const id = stateRef.id;
+      if ($('wb-output-format').value === 'html' && $('wb-html-source').value.trim()) {
+        run(() => saveWorkbenchToNode(stateRef, false)).then(() => {
+          if (node(id)?.pageId) openGeneratedHtml(id);
+        });
+        return;
+      }
+      openGeneratedHtml(id);
+    };
+  }
+
   $('wb-open-html-editor').onclick = () => {
     if (!wbState) return;
-    const id = wbState.id;
-    openHtml(id);
+    const stateRef = wbState;
+    const id = stateRef.id;
+    if ($('wb-output-format').value === 'html' && $('wb-html-source').value.trim()) {
+      run(() => saveWorkbenchToNode(stateRef, false)).then(() => {
+        if (node(id)?.pageId) openHtmlEditor(id);
+      });
+      return;
+    }
+    openHtmlEditor(id);
   };
 
   $('wb-import-file').onclick = () => run(async () => {
@@ -1362,14 +1385,25 @@
   function beginLink(id) { linkSource = id; surface.classList.add('linking'); toast(t('toast.linkingHint')); }
   function cancelLink() { linkSource = null; surface.classList.remove('linking'); drawEdges(); }
 
-  function openHtml(id) {
+  function openGeneratedHtml(id) {
+    run(async () => {
+      const original = node(id);
+      if (!original || !original.pageId) return;
+      const result = await call(window.studio.openGeneratedHtml({ nodeId: original.pageId }));
+      if (result?.status === 'ready') {
+        toast(t('toast.openedGeneratedHtml', { name: original.name }));
+      }
+    });
+  }
+
+  function openHtmlEditor(id) {
     run(async () => {
       const original = node(id);
       if (!original) return;
       const hasPage = Boolean(original.pageId);
       const result = await call(window.studio.openEditor(
         hasPage
-          ? { action: 'open', nodeId: original.pageId, fallbackBrowser: true }
+          ? { action: 'open', nodeId: original.pageId }
           : { action: 'new', name: original.name }
       ));
       if (result.status !== 'ready') return;
@@ -1379,7 +1413,7 @@
       }
       if (!hasPage) {
         const pages = await call(window.studio.libraryList());
-        const page = pages.find(p => p.path === result.path);
+        const page = pages.find(p => p.path === result.path || (result.pageId && p.id === result.pageId));
         if (page) { const before = snapshot(); node(id).pageId = page.id; await persist(before); }
       }
       await sync();
@@ -1419,9 +1453,9 @@
     });
   }
 
-  function openProject() {
+  function openProject(fromFinder = false) {
     return run(async () => {
-      const res = await call(window.studio.projectOpen({}));
+      const res = await call(window.studio.projectOpen({ fromFinder }));
       if (!res) return;
       data = res.document;
       history = [];
@@ -1501,7 +1535,8 @@
       [t('menu.openWorkbench'), () => openWorkbench(n.id), 'Enter', has],
       [t('menu.rename'), () => rename(n.id), 'F2', has],
       [t('menu.toggleFold'), () => change(() => n.collapsed = !n.collapsed), null, has], null,
-      [t('menu.editHtml'), () => openHtml(n.id), t('menu.dblclick'), has && Boolean(n.pageId)],
+      [t('menu.editHtml'), () => openGeneratedHtml(n.id), t('menu.dblclick'), has && Boolean(n.pageId)],
+      [t('menu.openHtmlEditor'), () => openHtmlEditor(n.id), null, has],
       [t('menu.exportMd'), () => exportMarkdownNode(n.id), null, has && Boolean(n?.ai?.markdown)]
     ];
     if (kind === 'view') return [[t('menu.fit'), fit, 'Ctrl 0'], [t('menu.actualSize'), () => setZoom(1), 'Ctrl 1'], [t('menu.zoomIn'), () => setZoom(zoom * 1.2), 'Ctrl +'], [t('menu.zoomOut'), () => setZoom(zoom / 1.2), 'Ctrl −'], null, [t('menu.expandAll'), () => change(map => map.nodes.forEach(n => n.collapsed = false))], [t('menu.reload'), () => run(sync)], null, [t('menu.guide'), () => toast(t('toast.guide'))]];
@@ -1522,14 +1557,14 @@
       const hasInputs = M.hasInputContent(n.ai?.inputs);
       const isWorking = workingAi.has(n.id);
       return [
-        ...(n.pageId ? [[t('menu.editHtml'), () => openHtml(n.id), t('menu.dblclick')]] : []),
+        ...(n.pageId ? [[t('menu.editHtml'), () => openGeneratedHtml(n.id), t('menu.dblclick')]] : []),
         [t('menu.openWorkbench'), () => openWorkbench(n.id), n.pageId ? 'Enter' : t('menu.dblclick')],
         ...(isWorking
           ? [[t('menu.aiWorking'), () => {}, null, false]]
           : hasInputs
             ? [[t('menu.runAi'), () => runNodeAi(n.id)]]
             : []),
-        ...(!n.pageId ? [[t('menu.openHtmlEditor'), () => openHtml(n.id)]] : []),
+        [t('menu.openHtmlEditor'), () => openHtmlEditor(n.id)],
         ...(n.ai?.markdown?.trim() ? [[t('menu.exportMd'), () => exportMarkdownNode(n.id)]] : []),
         null,
         [t('menu.newSubtopic'), () => create(n.id, { x: n.x + 286, y: n.y })],
@@ -1741,7 +1776,19 @@
   document.addEventListener('keyup', e => { if (e.code === 'Space') space = false; });
   window.studio.onKanbanChanged(requestRefresh);
   window.studio.onKanbanOffline(() => toast(t('toast.hubOffline'), true));
+  window.studio.onHubStatus?.(({ stage }) => {
+    if (stage === 'starting') toast(t('toast.hubStarting'));
+    else if (stage === 'started') logEntry(t('toast.hubStarted'), 'info');
+  });
   window.studio.onKanbanMenu?.(action => {
+    if (action === 'open-finder-project') {
+      if (document.querySelector('dialog[open]') || editing || gesture) {
+        toast(t('toast.finishEditingFirst'), true);
+        return;
+      }
+      openProject(true);
+      return;
+    }
     if (typeof action === 'string' && action.startsWith('locale:')) {
       i18n.setLocale(action.slice('locale:'.length));
       applyLocaleUI();
