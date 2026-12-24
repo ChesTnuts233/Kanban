@@ -15,7 +15,9 @@ const MAX_PAGES = 500;
 const MAX_BUNDLES = 200;
 const MAX_LINKS = 10000;
 const MAX_LEGACY_JSON = 8 * 1024 * 1024;
+const MAX_PROJECT_FILE = Math.ceil(MAX_ZIP * 4 / 3) + 12 * 1024 * 1024;
 const ALLOWED_LINK_KINDS = new Set(['navigate', 'dialog', 'state']);
+const EMBEDDED_ARCHIVE_SCRIPT_RE = /(<script\b[^>]*\bid\s*=\s*["']kanban-archive["'][^>]*>)([\s\S]*?)(<\/script>)/i;
 
 const sha256 = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 
@@ -259,6 +261,130 @@ function isZipHeader(buf) {
   return Buffer.isBuffer(buf) && buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b;
 }
 
+function isHtmlHeader(buf) {
+  if (!Buffer.isBuffer(buf) || !buf.length) return false;
+  const head = buf.subarray(0, Math.min(buf.length, 2048)).toString('utf8').replace(/^\uFEFF/, '').trimStart();
+  return /^(?:<!doctype\s+html\b|<html\b|<!--[\s\S]*?(?:<!doctype\s+html\b|<html\b))/i.test(head);
+}
+
+function escapeHtmlText(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function decodeHtmlArchive(buffer) {
+  if (buffer.length > MAX_PROJECT_FILE) {
+    throw new Error('单文件 HTML 工程超过大小限制。');
+  }
+  if (buffer.includes(0)) {
+    throw new Error('HTML 工程文件包含非法空字节。');
+  }
+  const htmlText = buffer.toString('utf8');
+  const match = EMBEDDED_ARCHIVE_SCRIPT_RE.exec(htmlText);
+  if (!match) {
+    throw new Error('此 HTML 文件不包含内嵌的 Kanban 工程归档（缺少 #kanban-archive）。');
+  }
+  const openTag = match[1];
+  const typeMatch = /\btype\s*=\s*["']([^"']+)["']/i.exec(openTag);
+  if (typeMatch && !/^(?:application\/octet-stream|application\/x-kanban-archive|text\/plain)$/i.test(typeMatch[1].trim())) {
+    throw new Error('内嵌 Kanban 归档脚本类型不受支持。');
+  }
+  const compact = match[2].replace(/\s+/g, '');
+  if (!compact || compact.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) {
+    throw new Error('HTML 文件中的 Kanban 归档 Base64 数据损坏。');
+  }
+  const zipBytes = Buffer.from(compact, 'base64');
+  if (!isZipHeader(zipBytes) || zipBytes.length > MAX_ZIP) {
+    throw new Error('HTML 文件内嵌的 Kanban ZIP 归档无效或超过 64 MB。');
+  }
+  const decoded = decodeZipArchive(zipBytes);
+  return { ...decoded, container: 'kanban-html' };
+}
+
+function buildStandaloneViewerHtml(clean, base64Archive) {
+  const pageMap = new Map(clean.pages.map(p => [p.id, p]));
+  const childrenByParent = new Map();
+  for (const node of clean.mindmap.nodes) {
+    const key = node.parentId || '__root__';
+    if (!childrenByParent.has(key)) childrenByParent.set(key, []);
+    childrenByParent.get(key).push(node);
+  }
+  const renderTree = parentKey => {
+    const items = childrenByParent.get(parentKey) || [];
+    if (!items.length) return '';
+    return '<ul>' + items.map(n => {
+      const linkedPage = n.pageId ? pageMap.get(n.pageId) : null;
+      const summary = n.summary ? `<p class="summary">${escapeHtmlText(n.summary)}</p>` : '';
+      const badge = linkedPage ? ` <a class="badge" href="#page-${escapeHtmlText(linkedPage.id)}">HTML 页面</a>` : '';
+      return `<li><div class="node"><strong>${escapeHtmlText(n.name)}</strong>${badge}${summary}</div>${renderTree(n.id)}</li>`;
+    }).join('') + '</ul>';
+  };
+  const pageSections = clean.pages.map(p => (
+    `<section class="page-card" id="page-${escapeHtmlText(p.id)}">` +
+    `<header><h2>${escapeHtmlText(p.name)}</h2></header>` +
+    `<iframe sandbox="allow-scripts" srcdoc="${escapeHtmlText(p.html)}" title="${escapeHtmlText(p.name)}"></iframe>` +
+    `</section>`
+  )).join('\n');
+
+  return [
+    '<!doctype html>',
+    '<html lang="zh-CN">',
+    '<head>',
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    `<title>${escapeHtmlText(clean.name)} — Kanban</title>`,
+    '<style>',
+    'body{margin:0;padding:28px;font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#f8fafc;color:#0f172a}',
+    'main{max-width:1180px;margin:0 auto}h1{margin:0 0 8px;font-size:22px}.hint{margin:0 0 20px;color:#64748b;font-size:13px}',
+    'ul{list-style:none;padding-left:20px;margin:8px 0;border-left:2px solid #cbd5e1}main>ul{padding-left:0;border-left:0}',
+    '.node{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:10px 14px;margin:8px 0;box-shadow:0 1px 2px rgba(15,23,42,.04)}',
+    '.summary{margin:6px 0 0;color:#475569;font-size:13px;white-space:pre-wrap}',
+    '.badge{display:inline-block;margin-left:8px;padding:2px 8px;border-radius:999px;background:#eff6ff;color:#1d4ed8;text-decoration:none;font-size:12px}',
+    '.page-card{margin-top:24px;background:#fff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden}',
+    '.page-card header{padding:10px 16px;background:#f1f5f9;border-bottom:1px solid #e2e8f0}.page-card h2{margin:0;font-size:15px}',
+    '.page-card iframe{width:100%;height:520px;border:0;display:block;background:#fff}',
+    '</style>',
+    '</head>',
+    '<body>',
+    '<main>',
+    `<h1>${escapeHtmlText(clean.name)}</h1>`,
+    '<p class="hint">Kanban 单文件离线工程（双击可用 Kanban 打开编辑，也可直接在任意浏览器中离线浏览）</p>',
+    renderTree('__root__'),
+    pageSections,
+    '</main>',
+    `<script id="kanban-archive" type="application/octet-stream">${base64Archive}</script>`,
+    '</body>',
+    '</html>'
+  ].join('\n');
+}
+
+function encodeKanbanHtmlArchive(input, { zipBytes = null, existingHtml = null } = {}) {
+  const clean = validateAndNormalizeProjectPayload(input);
+  const archiveBytes = Buffer.isBuffer(zipBytes) ? zipBytes : encodeKanbanArchive(clean);
+  const base64Archive = archiveBytes.toString('base64');
+  let html;
+  if (
+    typeof existingHtml === 'string' &&
+    isHtmlHeader(Buffer.from(existingHtml.slice(0, 2048), 'utf8')) &&
+    EMBEDDED_ARCHIVE_SCRIPT_RE.test(existingHtml)
+  ) {
+    html = existingHtml.replace(
+      EMBEDDED_ARCHIVE_SCRIPT_RE,
+      (_all, openTag, _oldPayload, closeTag) => `${openTag}${base64Archive}${closeTag}`
+    );
+  } else {
+    html = buildStandaloneViewerHtml(clean, base64Archive);
+  }
+  const out = Buffer.from(html, 'utf8');
+  if (out.length > MAX_PROJECT_FILE) {
+    throw new Error('生成的 .kanban.html 工程文件超过大小限制。');
+  }
+  return out;
+}
+
 function decodeZipArchive(buffer) {
   const expected = inspectZip(buffer, MAX_ENTRIES);
   let total = 0;
@@ -437,6 +563,7 @@ function decodeKanbanFile(data) {
   const buffer = Buffer.from(data);
   if (!buffer.length) throw new Error('工程文件为空。');
   if (isZipHeader(buffer)) return decodeZipArchive(buffer);
+  if (isHtmlHeader(buffer)) return decodeHtmlArchive(buffer);
   return decodeLegacyJson(buffer);
 }
 
@@ -444,7 +571,10 @@ module.exports = {
   ARCHIVE_FORMAT,
   ARCHIVE_VERSION,
   MAX_ZIP,
+  MAX_PROJECT_FILE,
   isZipHeader,
+  isHtmlHeader,
   encodeKanbanArchive,
+  encodeKanbanHtmlArchive,
   decodeKanbanFile
 };

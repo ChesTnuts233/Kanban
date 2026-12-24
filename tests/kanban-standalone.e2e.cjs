@@ -704,6 +704,23 @@ const path = require('node:path');
       assert.equal(openedB.ok && openedB.data.kind === 'archive', true);
       assert.equal(openedB.data.pages, 2);
       assert.equal(openedB.data.links, 1);
+
+      // 同时验证另存为 .kanban.html 单文件网页工程，以及 macOS open-file 双击直开 .kanban.html
+      const portableHtmlFile = path.join(userDataB, 'portable-all-in-one.kanban.html');
+      const savedHtmlProj = await pageB.evaluate(p => window.studio.projectSave({ filePath: p }), portableHtmlFile);
+      assert.equal(savedHtmlProj.ok && savedHtmlProj.data.saved, true);
+      const savedHtmlRaw = await fs.readFile(portableHtmlFile, 'utf8');
+      assert.match(savedHtmlRaw, /^<!doctype html>/i);
+      assert.match(savedHtmlRaw, /<script id="kanban-archive" type="application\/octet-stream">/);
+      if (process.platform === 'darwin') {
+        await appB.evaluate(({ app }, file) => {
+          app.emit('open-file', { preventDefault() {} }, file);
+        }, portableHtmlFile);
+        await pageB.waitForFunction(file => window.kanban.projectFile() === file, portableHtmlFile);
+      }
+
+      // 切回 portable-all-in-one.kanban 继续原有全量校验
+      await pageB.evaluate(p => window.studio.projectOpen({ filePath: p }), portableFile);
       await pageB.reload();
       await pageB.locator('body[data-ready="true"]').waitFor();
       assert.equal(await pageB.locator('#titlebar .window-title').textContent(), 'Kanban — portable-all-in-one.kanban');

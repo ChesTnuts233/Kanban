@@ -20,7 +20,8 @@
     "build:mac": "node scripts/build.cjs --mac",
     "build:mac:arm64": "node scripts/build.cjs --mac --arm64",
     "build:mac:intel": "node scripts/build.cjs --mac --x64",
-    "build:mac:all": "node scripts/build.cjs --mac --all"
+    "build:mac:all": "node scripts/build.cjs --mac --all",
+    "router:mac": "bash scripts/macos-html-router/install.sh"
   },
   "dependencies": {
     "fflate": "0.8.2",
@@ -74,6 +75,14 @@
       "category": "public.app-category.productivity",
       "icon": "assets/icon.icns",
       "minimumSystemVersion": "12.0",
+      "fileAssociations": [
+        {
+          "ext": "kanban",
+          "name": "Kanban Project",
+          "description": "Kanban Project",
+          "role": "Editor"
+        }
+      ],
       "extendInfo": {
         "UTExportedTypeDeclarations": [{
           "UTTypeIdentifier": "dev.kanban.app.project",
@@ -81,13 +90,22 @@
           "UTTypeConformsTo": ["public.data"],
           "UTTypeTagSpecification": { "public.filename-extension": ["kanban"] }
         }],
-        "CFBundleDocumentTypes": [{
-          "CFBundleTypeName": "Kanban Project",
-          "CFBundleTypeRole": "Editor",
-          "LSHandlerRank": "Owner",
-          "LSItemContentTypes": ["dev.kanban.app.project"],
-          "CFBundleTypeExtensions": ["kanban"]
-        }]
+        "CFBundleDocumentTypes": [
+          {
+            "CFBundleTypeName": "Kanban Project",
+            "CFBundleTypeRole": "Editor",
+            "LSHandlerRank": "Owner",
+            "LSItemContentTypes": ["dev.kanban.app.project"],
+            "CFBundleTypeExtensions": ["kanban"]
+          },
+          {
+            "CFBundleTypeName": "Kanban Portable HTML Project",
+            "CFBundleTypeRole": "Editor",
+            "LSHandlerRank": "Alternate",
+            "LSItemContentTypes": ["public.html"],
+            "CFBundleTypeExtensions": ["html", "htm"]
+          }
+        ]
       },
       "hardenedRuntime": true,
       "entitlements": "assets/entitlements.mac.plist",

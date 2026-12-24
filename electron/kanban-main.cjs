@@ -9,6 +9,7 @@ const {buildLinkedHtml} = require('./interaction.cjs');
 const {kanbanMenuTemplate} = require('./menu.cjs');
 const {AiProviderStore} = require('./ai-providers.cjs');
 const kanbanArchive = require('./kanban-archive.cjs');
+const projectCli = require('./project-cli.cjs');
 const MindmapModel = require('../renderer/mindmap-model.js');
 const I18n = require('../renderer/i18n.js');
 if (process.env.STUDIO_TOOL_ROLE === 'kanban' && !process.connected) throw new Error('请通过 HUB 打开 Kanban');
@@ -22,11 +23,26 @@ const indexPath=path.join(__dirname,'../renderer/kanban.html');
 const appIconPath=path.join(__dirname,'../assets/'+(app.isPackaged?'icon':'icon-debug')+(process.platform==='win32'?'.ico':'.png'));
 let library, mindmap, aiProviders, browserPreview, mainWindow, previewSessionReady=false, quitting=false, desktopReady=false;
 let currentLocale = I18n.DEFAULT_LOCALE, currentProjectFile = null, settingsQueue = Promise.resolve();
-// Finder 可能在 Electron 就绪前发送路径。只有主进程能提供待打开的工程。
+// Finder 可能在 Electron 就绪前发送路径。只有主进程能提供待打开的工程；必须在 requestSingleInstanceLock 之前注册 open-file 才能捕获冷启动首次双击。
 let pendingFinderFile = null;
 let canvasReady = false;
+let activateWindow = () => {};
 function notifyFinderOpen() {
   if (canvasReady && pendingFinderFile) mainWindow?.webContents.send('kanban:menu', 'open-finder-project');
+}
+if (!hubMode) {
+  const startupProject = projectCli.extractProjectPathFromArgv(process.argv, {
+    isPackaged: app.isPackaged,
+    defaultApp: Boolean(process.defaultApp)
+  });
+  if (startupProject) pendingFinderFile = startupProject;
+  app.on('open-file', (event, file) => {
+    if (!path.isAbsolute(file) || !projectCli.isKanbanProjectPath(file)) return;
+    event.preventDefault();
+    pendingFinderFile = path.resolve(file);
+    activateWindow();
+    notifyFinderOpen();
+  });
 }
 const uiSettingsFile = () => path.join(app.getPath('userData'), 'ui-settings.json');
 const tr = (key, params) => I18n.translate(currentLocale, key, params);
@@ -249,21 +265,31 @@ function installKanbanHandlers() {
 
     let file = null;
     if (process.env.STUDIO_TEST_USER_DATA && typeof filePath === 'string' && path.isAbsolute(filePath)) {
-      file = filePath.toLowerCase().endsWith('.kanban') ? filePath : filePath + '.kanban';
+      file = projectCli.normalizeProjectSavePath(filePath);
     } else if (!saveAs && bind && currentProjectFile) {
       file = currentProjectFile;
     } else {
       let defaultPath = currentProjectFile;
+      const preferHtml = projectCli.isKanbanHtmlPath(defaultPath);
       if (!defaultPath) {
         const rootTitle = (savedDoc.nodes.find(n => !n.parentId)?.name || '').trim().replace(/[<>:"/\\|?*]/g, '-').slice(0, 80);
         defaultPath = rootTitle
-          ? (rootTitle.toLowerCase().endsWith('.kanban') ? rootTitle : rootTitle + '.kanban')
+          ? projectCli.normalizeProjectSavePath(rootTitle, false)
           : tr('dlg.saveProjectDefault');
       }
+      const filters = preferHtml
+        ? [
+            { name: tr('dlg.projectHtmlFilter'), extensions: ['html'] },
+            { name: tr('dlg.projectFilter'), extensions: ['kanban'] }
+          ]
+        : [
+            { name: tr('dlg.projectFilter'), extensions: ['kanban'] },
+            { name: tr('dlg.projectHtmlFilter'), extensions: ['html'] }
+          ];
       const result = await dialog.showSaveDialog(mainWindow, {
         title: tr(saveAs ? 'dlg.saveProjectAsTitle' : 'dlg.saveProjectTitle'),
         defaultPath,
-        filters: [{ name: tr('dlg.projectFilter'), extensions: ['kanban'] }]
+        filters
       });
       if (result.canceled || !result.filePath) {
         return {
@@ -276,15 +302,26 @@ function installKanbanHandlers() {
           links: workspace.links.length
         };
       }
-      file = result.filePath.toLowerCase().endsWith('.kanban') ? result.filePath : result.filePath + '.kanban';
+      file = projectCli.normalizeProjectSavePath(result.filePath, preferHtml);
     }
 
     const resolvedFile = path.resolve(file);
-    const bytes = kanbanArchive.encodeKanbanArchive({
-      name: path.basename(resolvedFile, path.extname(resolvedFile)),
+    const archivePayload = {
+      name: projectCli.projectStem(resolvedFile),
       mindmap: archiveMindmap,
       ...workspace
-    });
+    };
+    const zipBytes = kanbanArchive.encodeKanbanArchive(archivePayload);
+    let bytes = zipBytes;
+    if (projectCli.isKanbanHtmlPath(resolvedFile)) {
+      let existingHtml = null;
+      const htmlShellSource = await fs.stat(resolvedFile).then(s => s.isFile() ? resolvedFile : null).catch(() => null)
+        || (projectCli.isKanbanHtmlPath(currentProjectFile) ? currentProjectFile : null);
+      if (htmlShellSource) {
+        existingHtml = await fs.readFile(htmlShellSource, 'utf8').catch(() => null);
+      }
+      bytes = kanbanArchive.encodeKanbanHtmlArchive(archivePayload, { zipBytes, existingHtml });
+    }
     await atomicWrite(resolvedFile, bytes, true);
     if (bind) {
       currentProjectFile = resolvedFile;
@@ -313,27 +350,34 @@ function installKanbanHandlers() {
       const result = await dialog.showOpenDialog(mainWindow, {
         title: tr('dlg.openProjectTitle'),
         properties: ['openFile'],
-        filters: [{ name: tr('dlg.projectFilter'), extensions: ['kanban', 'docmap'] }]
+        filters: [{ name: tr('dlg.projectFilter'), extensions: ['kanban', 'html', 'htm', 'docmap'] }]
       });
       if (result.canceled || !result.filePaths?.[0]) return null;
       file = result.filePaths[0];
     }
     const resolvedFile = path.resolve(file);
     const stat = await fs.stat(resolvedFile);
-    if (!stat.isFile() || stat.size > kanbanArchive.MAX_ZIP) {
-      throw new Error('工程文件无效或超过 64 MB。');
+    if (!stat.isFile() || stat.size > kanbanArchive.MAX_PROJECT_FILE) {
+      throw new Error('工程文件无效或超过大小限制。');
     }
     const decoded = kanbanArchive.decodeKanbanFile(await fs.readFile(resolvedFile));
     if (fromFinder) {
       const current = await mindmap.read();
       if (current.nodes.length) {
-        if (resolvedFile === currentProjectFile && (await fs.stat(mindmap.file)).mtimeMs >= stat.mtimeMs) return null;
-        const { response } = await dialog.showMessageBox(mainWindow, {
-          type: 'question', title: tr('dlg.openProjectTitle'),
-          message: tr('dlg.replaceCanvas', { name: path.basename(resolvedFile) }),
-          buttons: [tr('dlg.cancel'), tr('dlg.openProjectTitle')], cancelId: 0, defaultId: 0
-        });
-        if (response !== 1) return null;
+        const mindmapMtime = await fs.stat(mindmap.file).then(s => s.mtimeMs).catch(() => 0);
+        if (resolvedFile === currentProjectFile && mindmapMtime >= stat.mtimeMs) return null;
+        const boundStat = currentProjectFile
+          ? await fs.stat(currentProjectFile).catch(() => null)
+          : null;
+        const hasUnsavedChanges = !boundStat || mindmapMtime > boundStat.mtimeMs + 1500;
+        if (hasUnsavedChanges) {
+          const { response } = await dialog.showMessageBox(mainWindow, {
+            type: 'question', title: tr('dlg.openProjectTitle'),
+            message: tr('dlg.replaceCanvas', { name: path.basename(resolvedFile) }),
+            buttons: [tr('dlg.cancel'), tr('dlg.openProjectTitle')], cancelId: 0, defaultId: 0
+          });
+          if (response !== 1) return null;
+        }
       }
     }
     if (decoded.kind === 'archive') {
@@ -365,7 +409,7 @@ function installKanbanHandlers() {
       ])
     ];
     const savedDoc = await mindmap.replace(decoded.mindmap);
-    currentProjectFile = resolvedFile.toLowerCase().endsWith('.kanban') ? resolvedFile : null;
+    currentProjectFile = projectCli.isWritableKanbanProjectPath(resolvedFile) ? resolvedFile : null;
     await persistUiSettings();
     refresh();
     return {
@@ -520,15 +564,20 @@ else {
     if (!mainWindow) createKanbanWindow().catch(error => dialog.showErrorBox(tr('dlg.startupFailed'), error.message));
     else { if (mainWindow.isMinimized()) mainWindow.restore(); mainWindow.show(); mainWindow.focus(); }
   };
+  activateWindow = activate;
   if (!hubMode) {
-    app.on('open-file', (event, file) => {
-      if (!path.isAbsolute(file) || path.extname(file).toLowerCase() !== '.kanban') return;
-      event.preventDefault();
-      pendingFinderFile = path.resolve(file);
+    app.on('second-instance', (_event, commandLine, workingDirectory) => {
+      const cliProject = projectCli.extractProjectPathFromArgv(commandLine, {
+        cwd: workingDirectory || process.cwd(),
+        isPackaged: app.isPackaged,
+        defaultApp: Boolean(process.defaultApp)
+      });
+      if (cliProject) {
+        pendingFinderFile = cliProject;
+      }
       activate();
-      notifyFinderOpen();
+      if (cliProject) notifyFinderOpen();
     });
-    app.on('second-instance', activate);
     app.on('activate', () => { if (app.isReady()) activate(); });
     app.on('before-quit', () => { quitting = true; });
   }

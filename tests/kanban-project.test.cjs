@@ -15,8 +15,10 @@ const {
   ARCHIVE_FORMAT,
   ARCHIVE_VERSION,
   encodeKanbanArchive,
+  encodeKanbanHtmlArchive,
   decodeKanbanFile
 } = require('../electron/kanban-archive.cjs');
+const projectCli = require('../electron/project-cli.cjs');
 
 function sampleStudioProject(title, buttonId = 'go-next') {
   return {
@@ -407,4 +409,91 @@ test('透明识别并 100% 向后兼容旧版纯 JSON .kanban 与 .docmap（含�
   assert.equal(decodedFlow.mindmap.nodes[0].name, '旧输出规格');
   assert.equal(decodedFlow.mindmap.nodes[0].ai.inputs[0].content, '汇总旧文档');
   assert.equal(decodedFlow.mindmap.nodes[0].ai.markdown, '# 旧规格正文');
+});
+
+test('.kanban.html 单文件网页工程完整封装与解包 v2 归档、保留自定义查看器外壳并校验 CLI 路径识别', () => {
+  const payload = {
+    name: '守骨人状态机',
+    mindmap: {
+      version: 1,
+      nodes: [
+        { id: 'n-ready', name: 'Ready 待命', parentId: null, x: 0, y: 0, summary: 'Boss 入场待命', pageId: 'p-ready' },
+        { id: 'n-rite', name: 'Rite 仪式', parentId: 'n-ready', x: 286, y: 0, summary: '进入招式循环' }
+      ],
+      edges: [{ id: 'e-loop', source: 'n-rite', target: 'n-ready', label: '回环' }],
+      hiddenPages: []
+    },
+    pages: [
+      {
+        id: 'p-ready',
+        name: 'Ready 状态页',
+        project: {
+          format: 'html-studio-v2',
+          name: 'Ready 状态页',
+          data: { pages: [{ component: { tagName: 'body', components: '<main><h1>Ready</h1></main>' } }] },
+          js: '',
+          activity: []
+        }
+      }
+    ],
+    links: [],
+    sources: { 'source/kanban-flow.json': '{"views":["main","flow"]}' }
+  };
+
+  // 1. 全新生成 .kanban.html 自包含网页并无损解包
+  const htmlBytes = encodeKanbanHtmlArchive(payload);
+  const htmlText = htmlBytes.toString('utf8');
+  assert.match(htmlText, /^<!doctype html>/i);
+  assert.match(htmlText, /<script id="kanban-archive" type="application\/octet-stream">[A-Za-z0-9+/=]+<\/script>/);
+
+  const decoded = decodeKanbanFile(htmlBytes);
+  assert.equal(decoded.kind, 'archive');
+  assert.equal(decoded.container, 'kanban-html');
+  assert.equal(decoded.name, '守骨人状态机');
+  assert.equal(decoded.mindmap.nodes.length, 2);
+  assert.equal(decoded.pages.length, 1);
+  assert.equal(decoded.sources['source/kanban-flow.json'], '{"views":["main","flow"]}');
+
+  // 2. 原地保存已有自定义查看器 .kanban.html 时保留外层自定义 HTML/CSS/JS 外壳，仅更新 #kanban-archive 载荷
+  const customViewerShell = [
+    '<!DOCTYPE html>',
+    '<html lang="zh-CN"><head><meta charset="utf-8"><title>Custom Portable Viewer</title><style>.custom-shell{color:#2563eb}</style></head>',
+    '<body><div id="custom-portable-root">Custom Flow UI</div>',
+    '<script id="kanban-archive" type="application/octet-stream">OLD_PLACEHOLDER</script>',
+    '<script>window.__PORTABLE_VIEWER__ = true;</script></body></html>'
+  ].join('\n');
+  const updatedPayload = {
+    ...payload,
+    mindmap: {
+      ...payload.mindmap,
+      nodes: [...payload.mindmap.nodes, { id: 'n-stun', name: 'Stun 破甲', parentId: 'n-rite', x: 572, y: 0 }]
+    }
+  };
+  const preservedBytes = encodeKanbanHtmlArchive(updatedPayload, { existingHtml: customViewerShell });
+  const preservedText = preservedBytes.toString('utf8');
+  assert.match(preservedText, /Custom Portable Viewer/);
+  assert.match(preservedText, /window\.__PORTABLE_VIEWER__ = true/);
+  assert.doesNotMatch(preservedText, /OLD_PLACEHOLDER/);
+  const redecoded = decodeKanbanFile(preservedBytes);
+  assert.equal(redecoded.mindmap.nodes.length, 3);
+  assert.equal(redecoded.sources['source/kanban-flow.json'], '{"views":["main","flow"]}');
+
+  // 3. 普通 HTML（无 #kanban-archive）或损坏 Base64 明确拒绝
+  assert.throws(() => decodeKanbanFile(Buffer.from('<!doctype html><html><body><h1>普通网页</h1></body></html>', 'utf8')), /缺少 #kanban-archive/);
+  assert.throws(
+    () => decodeKanbanFile(Buffer.from('<!doctype html><html><body><script id="kanban-archive" type="application/octet-stream">!!!bad!!!</script></body></html>', 'utf8')),
+    /Base64 数据损坏/
+  );
+
+  // 4. CLI 扩展名与参数解析支持 .kanban.html / .kanban / .docmap，拒绝普通 .html
+  assert.equal(projectCli.isKanbanProjectPath('/tmp/KNELL.kanban.html'), true);
+  assert.equal(projectCli.isKanbanProjectPath('/tmp/KNELL.KANBAN.HTML'), true);
+  assert.equal(projectCli.isKanbanProjectPath('/tmp/KNELL.kanban'), true);
+  assert.equal(projectCli.isKanbanProjectPath('/tmp/normal.html'), false);
+  assert.equal(projectCli.projectStem('/tmp/KNELL_BOSS.kanban.html'), 'KNELL_BOSS');
+  assert.equal(projectCli.normalizeProjectSavePath('/tmp/out.html', true), '/tmp/out.kanban.html');
+  assert.equal(
+    projectCli.extractProjectPathFromArgv(['/Applications/Kanban.app/Contents/MacOS/Kanban', '--flag', '/tmp/boss.kanban.html'], { isPackaged: true }),
+    path.resolve('/tmp/boss.kanban.html')
+  );
 });
